@@ -4,10 +4,44 @@ import json
 import time
 
 from . import discovery
+from . import isolation
 from . import registry
 from . import state
 from . import transport
 from .config import ENDPOINT_TIMEOUTS, logger
+
+
+_OUTCOME_UNKNOWN_POST_ERROR = (
+    "OUTCOME_UNKNOWN: the POST may have reached Ghidra and may have been "
+    "applied; automatic replay is suppressed. Inspect the target state "
+    "before deciding whether to retry."
+)
+
+
+def _outcome_unknown_post_response(endpoint: str, error: BaseException) -> str:
+    """Return an explicit, machine-readable ambiguity result for a POST."""
+    path = endpoint if endpoint.startswith("/") else f"/{endpoint}"
+    return json.dumps(
+        {
+            "error": f"{_OUTCOME_UNKNOWN_POST_ERROR} Transport error: {error}",
+            "outcome_unknown": True,
+            "retry_safe": False,
+            "endpoint": path,
+        }
+    )
+
+
+def _not_sent_post_response(endpoint: str, error: BaseException) -> str:
+    """Return machine-readable proof that an automatic replay is safe."""
+    path = endpoint if endpoint.startswith("/") else f"/{endpoint}"
+    return json.dumps(
+        {
+            "error": str(error),
+            "outcome_unknown": False,
+            "retry_safe": True,
+            "endpoint": path,
+        }
+    )
 
 
 def get_timeout(endpoint: str, payload: dict | None = None) -> int:
@@ -27,6 +61,17 @@ def get_timeout(endpoint: str, payload: dict | None = None) -> int:
         count += len(payload.get("disassembly_comments", []))
         count += 1 if payload.get("plate_comment") else 0
         return min(base + count * 8, 600)
+
+    if name == "attach":
+        # Java caps attach at requested timeout_seconds + 30, with a 150-second
+        # maximum. Preserve a 15-second bridge margin around that full endpoint
+        # deadline so the client receives the conclusive response.
+        try:
+            requested = int(payload.get("timeout_seconds", 60))
+        except (TypeError, ValueError):
+            requested = 60
+        requested = max(1, min(requested, 120))
+        return requested + 45
 
     return base
 
@@ -101,6 +146,38 @@ def _try_reconnect() -> bool:
     if not state._connected_project:
         return False
 
+    if isolation.strict_url_enabled():
+        try:
+            tcp_url = isolation.strict_server_url()
+            info = isolation.fetch_strict_instance_info(
+                tcp_url)
+            if not isolation.requested_project_matches(
+                info,
+                state._connected_project,
+            ):
+                return False
+            state._active_tcp = tcp_url
+            state._active_socket = None
+            state._transport_mode = "tcp"
+            state._connected_project = (
+                info.get("project")
+                or state._connected_project)
+            registry._fetch_and_register_schema()
+            logger.info(
+                "Reconnected through the strict Ghidra URL "
+                f"{tcp_url}"
+            )
+            return True
+        except Exception as exc:
+            state._active_tcp = None
+            state._active_socket = None
+            state._transport_mode = "none"
+            logger.warning(
+                "Strict reconnect failed: "
+                f"{exc}"
+            )
+            return False
+
     instances = discovery.discover_instances()
     for inst in instances:
         if inst.get("project", "") == state._connected_project:
@@ -174,8 +251,7 @@ def dispatch_post(
     # POST endpoints are non-idempotent (rename/create/set/delete/batch writes). Unlike GET,
     # they must NOT be blindly retried: if the request reached the server it may have already
     # applied the write, so resending after a 5xx or a mid-flight drop risks double-applying.
-    # The only safe retry is re-establishing a connection that failed before the request was
-    # sent — attempted once on the first iteration. Everything else surfaces as an error.
+    # The only safe retry is a transport-proven pre-send failure, attempted once.
     for attempt in range(retries):
         try:
             text, status = transport.do_request(
@@ -184,14 +260,19 @@ def dispatch_post(
             if status == 200:
                 return text.strip()
             # Request reached the server (got an HTTP status) — do not retry a write.
+            if status >= 500:
+                return _outcome_unknown_post_response(
+                    endpoint,
+                    RuntimeError(f"HTTP {status}: {text.strip()}"),
+                )
             return json.dumps({"error": f"HTTP {status}: {text.strip()}"})
-        except (ConnectionError, OSError) as e:
-            # Pre-send connection failure: re-establish once and retry. A drop after the
-            # request was sent is indistinguishable here, so we only ever try this once.
+        except transport.RequestNotSentError as e:
             if attempt == 0 and _try_reconnect():
                 continue
-            return json.dumps({"error": str(e)})
+            return _not_sent_post_response(endpoint, e)
+        except (ConnectionError, OSError) as e:
+            return _outcome_unknown_post_response(endpoint, e)
         except Exception as e:
-            return json.dumps({"error": str(e)})
+            return _outcome_unknown_post_response(endpoint, e)
 
     return json.dumps({"error": "Max retries exceeded"})

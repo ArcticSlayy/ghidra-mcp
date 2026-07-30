@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import platform
+import re
 import shutil
 from pathlib import Path
 from typing import Iterable, MutableMapping, Optional
@@ -16,8 +17,7 @@ except ImportError:  # pragma: no cover - non-Windows test environments
 
 _REQUIRED_DLLS = ("dbgeng.dll", "dbghelp.dll", "dbgmodel.dll")
 _PACKAGE_REPOSITORY = (
-    r"Local Settings\Software\Microsoft\Windows\CurrentVersion"
-    r"\AppModel\PackageRepository\Packages"
+    r"Local Settings\Software\Microsoft\Windows\CurrentVersion" r"\AppModel\PackageRepository\Packages"
 )
 
 
@@ -70,45 +70,65 @@ def _find_store_install() -> Optional[Path]:
         return None
 
     packages_key = winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, _PACKAGE_REPOSITORY)
+    candidates: list[tuple[tuple[int, ...], Path]] = []
     try:
         index = 0
         while True:
             try:
                 package_name = winreg.EnumKey(packages_key, index)
             except OSError:
-                return None
+                break
             index += 1
-            if "WinDbg" not in package_name or "_neutral_" in package_name:
+            if not package_name.lower().startswith("microsoft.windbg_") or "_neutral_" in package_name.lower():
                 continue
             candidate = Path(r"C:\Program Files\WindowsApps") / package_name / _store_arch_dir()
-            if candidate.is_dir():
-                return candidate
+            if has_required_dbgeng_dlls(candidate):
+                version_match = re.search(
+                    r"Microsoft\.WinDbg_([0-9.]+)_",
+                    package_name,
+                    re.IGNORECASE,
+                )
+                version = tuple(int(part) for part in version_match.group(1).split(".")) if version_match else ()
+                candidates.append((version, candidate))
     finally:
         winreg.CloseKey(packages_key)
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1]
 
 
 def _cache_store_install(store_dir: Path, localappdata: Optional[Path | str] = None) -> Path:
-    local_root = Path(localappdata) if localappdata else Path(os.environ.get("LOCALAPPDATA", ""))
-    if not local_root:
-        return store_dir
-
-    cache_dir = local_root / "ghidra_mcp_pybag_cache"
-    version_file = cache_dir / "version.txt"
-
-    def rebuild_cache() -> None:
-        if cache_dir.exists():
-            shutil.rmtree(cache_dir)
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        for dll_name in _REQUIRED_DLLS:
-            shutil.copy2(store_dir / dll_name, cache_dir / dll_name)
-        version_file.write_text(str(store_dir), encoding="utf-8")
-
-    if not cache_dir.is_dir():
-        rebuild_cache()
+    if localappdata:
+        local_root = Path(localappdata)
     else:
-        cached_source = version_file.read_text(encoding="utf-8") if version_file.is_file() else ""
-        if cached_source != str(store_dir) or not has_required_dbgeng_dlls(cache_dir):
-            rebuild_cache()
+        configured_root = os.environ.get("LOCALAPPDATA", "").strip()
+        local_root = Path(configured_root) if configured_root else Path.home() / "AppData" / "Local"
+
+    package_key = re.sub(
+        r"[^A-Za-z0-9._-]+",
+        "_",
+        store_dir.parent.name or "current",
+    )
+    cache_dir = local_root / "GhidraMCP" / "windbg" / package_key
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    for dll_name in _REQUIRED_DLLS:
+        source = store_dir / dll_name
+        destination = cache_dir / dll_name
+        source_stat = source.stat()
+        needs_copy = (
+            not destination.is_file()
+            or destination.stat().st_size != source_stat.st_size
+            or destination.stat().st_mtime_ns != source_stat.st_mtime_ns
+        )
+        if needs_copy:
+            temporary = cache_dir / f".{dll_name}.{os.getpid()}.tmp"
+            shutil.copy2(source, temporary)
+            os.replace(temporary, destination)
+
+    if not has_required_dbgeng_dlls(cache_dir):
+        raise RuntimeError(f"Cached WinDbg runtime is incomplete: {cache_dir}")
 
     return cache_dir
 

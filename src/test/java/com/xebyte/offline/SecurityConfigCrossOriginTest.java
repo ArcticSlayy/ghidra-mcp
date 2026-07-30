@@ -124,6 +124,16 @@ public class SecurityConfigCrossOriginTest extends TestCase {
         assertTrue(SecurityConfig.pathWithinScope("/Mods/PD2-S12/Bnclient.dll", "/Mods/PD2-S12"));
     }
 
+    public void testPathWithinScopeRootAllowsOnlyRootedDomainFiles() {
+        // Qualification owns a whole isolated Ghidra project.  The matching
+        // scope must therefore be the Ghidra domain root, not its Windows
+        // filesystem directory.
+        assertTrue(SecurityConfig.pathWithinScope("/", "/"));
+        assertTrue(SecurityConfig.pathWithinScope("/GhidraDebuggerFixture.exe", "/"));
+        assertTrue(SecurityConfig.pathWithinScope("/nested/fixture.dll", "/"));
+        assertFalse(SecurityConfig.pathWithinScope("GhidraDebuggerFixture.exe", "/"));
+    }
+
     public void testPathWithinScopeRejectsPrefixCollision() {
         // The whole point: a sibling that shares a string prefix must NOT match.
         assertFalse(SecurityConfig.pathWithinScope("/Mods/PD2-S12-OTHER/x.dll", "/Mods/PD2-S12"));

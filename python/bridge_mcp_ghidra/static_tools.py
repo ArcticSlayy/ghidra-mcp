@@ -6,15 +6,17 @@ import os
 
 from . import discovery
 from . import dispatch
+from . import isolation
 from . import registry
 from . import state
 from . import transport
 from .config import DEFAULT_TCP_URL, STATIC_TOOL_NAMES, logger
 from .server import Context, mcp
+from .tool_annotations import static_tool_annotations
 from .validation import validate_server_url
 
 
-@mcp.tool()
+@mcp.tool(annotations=static_tool_annotations("list_instances"))
 def list_instances() -> str:
     """
     List known Ghidra instances from UDS discovery and the active TCP fallback.
@@ -22,6 +24,39 @@ def list_instances() -> str:
     Returns JSON with each instance's project name, PID, open programs, and
     socket path or TCP URL. Also shows which instance is currently connected.
     """
+    if isolation.strict_url_enabled():
+        try:
+            strict_url = isolation.strict_server_url()
+            info = isolation.fetch_strict_instance_info(
+                strict_url)
+        except isolation.StrictIsolationError as exc:
+            return json.dumps(
+                {
+                    "instances": [],
+                    "strict_isolation": True,
+                    "error": str(exc),
+                }
+            )
+        strict_instance = {
+            "transport": "tcp",
+            "url": strict_url,
+            "discovery": "strict-url",
+            **info,
+        }
+        strict_instance["connected"] = (
+            state._transport_mode == "tcp"
+            and state._active_tcp == strict_url
+        )
+        return json.dumps(
+            {
+                "instances": [
+                    _summarize_instance(strict_instance)
+                ],
+                "strict_isolation": True,
+            },
+            indent=2,
+        )
+
     instances = discovery.discover_instances()
     tcp_instance = discovery.discover_active_tcp_instance()
     if tcp_instance:
@@ -84,7 +119,7 @@ def _summarize_instance(inst: dict) -> dict:
     return summary
 
 
-@mcp.tool()
+@mcp.tool(annotations=static_tool_annotations("connect_instance"))
 async def connect_instance(project: str, ctx: Context | None = None) -> str:
     """
     Switch the MCP bridge to a different Ghidra instance by project name.
@@ -104,6 +139,12 @@ async def connect_instance(project: str, ctx: Context | None = None) -> str:
     Args:
         project: Project name (or substring) to connect to
     """
+    if isolation.strict_url_enabled():
+        return await _connect_strict_instance(
+            project,
+            ctx,
+        )
+
     instances = discovery.discover_instances()
 
     # Try UDS instances first
@@ -239,7 +280,73 @@ async def connect_instance(project: str, ctx: Context | None = None) -> str:
         )
 
 
-@mcp.tool()
+async def _connect_strict_instance(
+    project: str,
+    ctx: Context | None,
+) -> str:
+    """Connect only to the configured qualification URL."""
+    try:
+        tcp_url = isolation.strict_server_url()
+        info = isolation.fetch_strict_instance_info(
+            tcp_url)
+        if not isolation.requested_project_matches(
+            info,
+            project,
+        ):
+            return json.dumps(
+                {
+                    "error": (
+                        f"Strict instance project "
+                        f"'{info.get('project') or 'unknown'}' "
+                        f"does not match '{project}'"
+                    ),
+                    "strict_isolation": True,
+                    "url": tcp_url,
+                }
+            )
+
+        state._active_tcp = tcp_url
+        state._active_socket = None
+        state._transport_mode = "tcp"
+        state._connected_project = (
+            info.get("project") or None)
+        count = registry._fetch_and_register_schema()
+        total = len(state._full_schema)
+        note = (
+            f"Loaded {count}/{total} tools (default groups). "
+            "Use load_tool_group() for more."
+            if state._lazy_mode
+            else f"Loaded all {count} tools on connect."
+        )
+        await registry._notify_tools_changed(ctx)
+        return json.dumps(
+            {
+                "connected": True,
+                "transport": "tcp",
+                "url": tcp_url,
+                "project": state._connected_project,
+                "pid": info.get("pid"),
+                "strict_isolation": True,
+                "tools_registered": count,
+                "tools_total": total,
+                "loaded_groups": sorted(
+                    state._loaded_groups),
+                "note": note,
+            }
+        )
+    except Exception as exc:
+        state._transport_mode = "none"
+        state._active_tcp = None
+        state._active_socket = None
+        return json.dumps(
+            {
+                "error": str(exc),
+                "strict_isolation": True,
+            }
+        )
+
+
+@mcp.tool(annotations=static_tool_annotations("list_tool_groups"))
 def list_tool_groups() -> str:
     """
     List all available tool groups with their tool counts and loaded status.
@@ -255,7 +362,7 @@ def list_tool_groups() -> str:
     return json.dumps({"groups": groups, "total_tools": len(state._full_schema)}, indent=2)
 
 
-@mcp.tool()
+@mcp.tool(annotations=static_tool_annotations("load_tool_group"))
 async def load_tool_group(group: str, ctx: Context | None = None) -> str:
     """
     Load all tools in a category. Accepts a category name or "all" to load everything.
@@ -321,7 +428,7 @@ async def load_tool_group(group: str, ctx: Context | None = None) -> str:
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=static_tool_annotations("unload_tool_group"))
 async def unload_tool_group(group: str, ctx: Context | None = None) -> str:
     """
     Unload all tools in a category. Default groups are protected from unloading.
@@ -354,7 +461,7 @@ async def unload_tool_group(group: str, ctx: Context | None = None) -> str:
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=static_tool_annotations("check_tools"))
 async def check_tools(tools: str) -> str:
     """
     Check if specific tools are callable right now. Returns status for each tool:
@@ -412,7 +519,7 @@ async def check_tools(tools: str) -> str:
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=static_tool_annotations("search_tools"))
 async def search_tools(query: str, limit: int = 15) -> str:
     """
     Search the full Ghidra tool catalog by keyword — including tools whose group
@@ -468,7 +575,7 @@ async def search_tools(query: str, limit: int = 15) -> str:
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=static_tool_annotations("import_file"))
 async def import_file(
     file_path: str,
     project_folder: str = "/",
@@ -545,6 +652,31 @@ async def import_file(
 
 def _auto_connect():
     """Try to auto-connect to a single running instance on startup."""
+    if isolation.strict_url_enabled():
+        try:
+            tcp_url = isolation.strict_server_url()
+            info = isolation.fetch_strict_instance_info(
+                tcp_url)
+            state._active_tcp = tcp_url
+            state._active_socket = None
+            state._transport_mode = "tcp"
+            state._connected_project = (
+                info.get("project") or None)
+            count = registry._fetch_and_register_schema()
+            logger.info(
+                "Auto-connected in strict single-URL mode "
+                f"to {tcp_url}, registered {count} tools"
+            )
+        except Exception as exc:
+            state._active_tcp = None
+            state._active_socket = None
+            state._transport_mode = "none"
+            logger.info(
+                "Strict Ghidra target is not ready: "
+                f"{exc}"
+            )
+        return
+
     # Try UDS first
     instances = discovery.discover_instances()
     if len(instances) == 1:

@@ -155,6 +155,57 @@ class TestEngineHelpers:
         assert result["name"] == "ping"
         assert engine._state == engine_module.DebuggerState.STOPPED
 
+    def test_name_attach_rejects_ambiguous_processes(self):
+        engine_module = import_engine_with_stubs()
+
+        class FakeBase:
+            def __init__(self):
+                self.attached = []
+
+            def pids_by_name(self, _target):
+                return [
+                    (100, r"C:\one\fixture.exe", "fixture"),
+                    (200, r"C:\two\fixture.exe", "fixture"),
+                ]
+
+            def attach_proc(self, pid):
+                self.attached.append(pid)
+
+        base = FakeBase()
+        engine = make_engine(engine_module, base, engine_module.DebuggerState.DETACHED)
+
+        with pytest.raises(RuntimeError, match=r"ambiguous.*100, 200.*explicit PID"):
+            engine._attach_impl("fixture.exe")
+
+        assert base.attached == []
+        assert engine._state == engine_module.DebuggerState.DETACHED
+
+    def test_process_discovery_normalizes_and_deduplicates_matches(self):
+        engine_module = import_engine_with_stubs()
+
+        class FakeBase:
+            def pids_by_name(self, _target):
+                return [
+                    (200, r"C:\two\fixture.exe", "fixture"),
+                    100,
+                    (200, r"C:\two\fixture.exe", "fixture"),
+                ]
+
+        engine = make_engine(
+            engine_module,
+            FakeBase(),
+            engine_module.DebuggerState.DETACHED,
+        )
+
+        assert engine._find_processes_by_name_impl("fixture.exe") == [
+            {"pid": 100, "name": "fixture.exe", "path": ""},
+            {
+                "pid": 200,
+                "name": "fixture",
+                "path": r"C:\two\fixture.exe",
+            },
+        ]
+
     def test_module_tuple_is_translated_to_module_info(self):
         engine_module = import_engine_with_stubs()
 
@@ -337,10 +388,10 @@ class TestMemoryAndRegisterWrites:
         base = FakeBase()
         engine = make_engine(engine_module, base, engine_module.DebuggerState.STOPPED)
 
-        n = engine._write_memory_impl(0x401000, b"\x90\x90\xC3")
+        n = engine._write_memory_impl(0x401000, b"\x90\x90\xc3")
 
         assert n == 3
-        assert base.writes == [(0x401000, b"\x90\x90\xC3")]
+        assert base.writes == [(0x401000, b"\x90\x90\xc3")]
 
     def test_write_memory_requires_stopped_state(self):
         engine_module = import_engine_with_stubs()

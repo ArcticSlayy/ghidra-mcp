@@ -1,7 +1,7 @@
 {
   "version": "6.0.0",
   "description": "GhidraMCP REST API Endpoint Specification",
-  "total_endpoints": 272,
+  "total_endpoints": 276,
   "categories": {
     "listing": "List program data",
     "getter": "Get specific data",
@@ -17,7 +17,12 @@
     "server": "Server connection and version control",
     "script": "Script execution",
     "utility": "Utility endpoints",
-    "emulation": "P-code emulation (run functions with controlled inputs)"
+    "emulation": "P-code emulation (run functions with controlled inputs)",
+    "debugger": "Bounded native Ghidra debugger operations",
+    "function": "Function metadata and tagging",
+    "headless": "Headless Ghidra lifecycle operations",
+    "documentation": "Reverse-engineering documentation workflows",
+    "system": "MCP and runtime health information"
   },
   "endpoints": [
     {
@@ -712,11 +717,43 @@
       "description": "Create union"
     },
     {
+      "path": "/debugger/attach",
+      "method": "POST",
+      "category": "debugger",
+      "params": [
+        "pid",
+        "expected_executable_path",
+        "expected_start_identity",
+        "program",
+        "timeout_seconds",
+        "attach_flags"
+      ],
+      "description": "Attach Ghidra's exact local dbgeng TraceRMI launcher to one numeric PID after required path/start identity checks"
+    },
+    {
+      "path": "/debugger/capabilities",
+      "method": "GET",
+      "category": "debugger",
+      "params": [
+        "program"
+      ],
+      "description": "Describe the bounded native Ghidra TraceRMI dbgeng debugger lane"
+    },
+    {
+      "path": "/debugger/detach",
+      "method": "POST",
+      "category": "debugger",
+      "params": [],
+      "description": "Detach the native TraceRMI debug session while preserving the target process"
+    },
+    {
       "path": "/debugger/dynamic_to_static",
       "method": "GET",
       "category": "debugger",
       "params": [
-        "address"
+        "address",
+        "program",
+        "trace_module_path"
       ],
       "description": "Translate a runtime dynamic address from the current trace back to a static Ghidra program address"
     },
@@ -726,21 +763,6 @@
       "category": "debugger",
       "params": [],
       "description": "Interrupt (break into) the running target"
-    },
-    {
-      "path": "/debugger/launch",
-      "method": "POST",
-      "category": "debugger",
-      "params": [
-        "executable_path",
-        "args",
-        "cwd",
-        "timeout_seconds",
-        "program",
-        "offer",
-        "python_executable"
-      ],
-      "description": "Launch an executable through Ghidra's Trace RMI debugger launcher"
     },
     {
       "path": "/debugger/launch_offers",
@@ -756,14 +778,23 @@
       "method": "GET",
       "category": "debugger",
       "params": [],
-      "description": "List all breakpoints in the current trace"
+      "description": "List breakpoints valid at the current native trace snapshot"
     },
     {
       "path": "/debugger/modules",
       "method": "GET",
       "category": "debugger",
       "params": [],
-      "description": "List modules (DLLs/EXEs) loaded in the debugged process"
+      "description": "List live trace modules with explicit object-model and image-path-claim identities"
+    },
+    {
+      "path": "/debugger/processes",
+      "method": "GET",
+      "category": "debugger",
+      "params": [
+        "name"
+      ],
+      "description": "List at most 100 local processes with PID, executable identity, and start identity. Never returns command-line arguments."
     },
     {
       "path": "/debugger/read_memory",
@@ -773,14 +804,14 @@
         "address",
         "size"
       ],
-      "description": "Read memory from the debugged process. Returns hex dump and DWORD interpretation."
+      "description": "Force and return 1-4096 bytes of live target memory at the present snapshot"
     },
     {
       "path": "/debugger/registers",
       "method": "GET",
       "category": "debugger",
       "params": [],
-      "description": "Read CPU registers from the current debug trace snapshot. Shows general-purpose registers (EAX-EDI, EIP, ESP, EFLAGS for x86)"
+      "description": "Force and return live CPU registers for the target's present snapshot"
     },
     {
       "path": "/debugger/remove_breakpoint",
@@ -789,7 +820,7 @@
       "params": [
         "address"
       ],
-      "description": "Remove a breakpoint at an address"
+      "description": "Remove only the exact physical artifacts ledgered for an MCP-owned breakpoint"
     },
     {
       "path": "/debugger/resume",
@@ -803,9 +834,11 @@
       "method": "POST",
       "category": "debugger",
       "params": [
-        "address"
+        "address",
+        "program",
+        "trace_module_path"
       ],
-      "description": "Set a software execution breakpoint at an address in the trace"
+      "description": "Set one mapped software execution breakpoint and ledger its exact physical artifacts"
     },
     {
       "path": "/debugger/stack_trace",
@@ -814,7 +847,7 @@
       "params": [
         "depth"
       ],
-      "description": "Get the call stack backtrace for the current thread"
+      "description": "Return the present-snapshot call stack for the PID-owned current thread"
     },
     {
       "path": "/debugger/static_to_dynamic",
@@ -822,7 +855,8 @@
       "category": "debugger",
       "params": [
         "address",
-        "program"
+        "program",
+        "trace_module_path"
       ],
       "description": "Translate a static Ghidra program address to a runtime dynamic address in the current trace"
     },
@@ -831,7 +865,7 @@
       "method": "GET",
       "category": "debugger",
       "params": [],
-      "description": "Get debugger status: active trace, thread, execution state, module count"
+      "description": "Get native debugger lifecycle and MCP-owned session snapshot state"
     },
     {
       "path": "/debugger/step_into",
@@ -855,11 +889,18 @@
       "description": "Step over the next instruction (does not follow calls)"
     },
     {
+      "path": "/debugger/threads",
+      "method": "GET",
+      "category": "debugger",
+      "params": [],
+      "description": "List live threads in the current native trace snapshot"
+    },
+    {
       "path": "/debugger/traces",
       "method": "GET",
       "category": "debugger",
       "params": [],
-      "description": "List all open debug traces"
+      "description": "List only the MCP-owned native trace; returns empty before attach or while its session cannot be safely leased"
     },
     {
       "path": "/decompile_function",
@@ -2033,17 +2074,6 @@
       "description": "Move data type to category"
     },
     {
-      "path": "/rename_data_type",
-      "method": "POST",
-      "category": "datatype",
-      "params": [
-        "old_name",
-        "new_name",
-        "program"
-      ],
-      "description": "Rename a data type (struct, union, enum, typedef) in place, preserving existing applications of it"
-    },
-    {
       "path": "/move_file",
       "method": "POST",
       "category": "project",
@@ -2202,6 +2232,17 @@
         "program"
       ],
       "description": "Rename data symbol"
+    },
+    {
+      "path": "/rename_data_type",
+      "method": "POST",
+      "category": "datatype",
+      "params": [
+        "old_name",
+        "new_name",
+        "program"
+      ],
+      "description": "Rename a data type (struct, union, enum, typedef) in place, preserving existing applications of it"
     },
     {
       "path": "/rename_external_location",

@@ -77,14 +77,46 @@ public class AnnotationScanner {
 
     /** Generate a JSON schema string describing all discovered tools. */
     public String generateSchema() {
+        return generateSchema(descriptors);
+    }
+
+    /**
+     * Generate a JSON schema for an explicit descriptor collection.
+     *
+     * <p>The GUI plugin uses this to combine annotation-discovered tools with
+     * its small, explicitly allowlisted set of direct GUI routes. Sorting and
+     * duplicate rejection keep the published contract deterministic and make
+     * accidental double registration fail before the HTTP server starts.</p>
+     */
+    public static String generateSchema(Collection<ToolDescriptor> toolDescriptors) {
+        List<ToolDescriptor> ordered = normalizedDescriptors(toolDescriptors);
         StringBuilder sb = new StringBuilder();
         sb.append("{\"tools\": [");
-        for (int i = 0; i < descriptors.size(); i++) {
+        for (int i = 0; i < ordered.size(); i++) {
             if (i > 0) sb.append(", ");
-            sb.append(descriptors.get(i).toJson());
+            sb.append(ordered.get(i).toJson());
         }
-        sb.append("], \"count\": ").append(descriptors.size()).append("}");
+        sb.append("], \"count\": ").append(ordered.size()).append("}");
         return sb.toString();
+    }
+
+    /**
+     * Return descriptors ordered by path, rejecting a conflicting duplicate
+     * before it can become an ambiguous MCP tool name.
+     */
+    public static List<ToolDescriptor> normalizedDescriptors(
+            Collection<ToolDescriptor> toolDescriptors) {
+        Map<String, ToolDescriptor> byPath = new HashMap<>();
+        for (ToolDescriptor descriptor : toolDescriptors) {
+            ToolDescriptor prior = byPath.putIfAbsent(descriptor.path(), descriptor);
+            if (prior != null) {
+                throw new IllegalArgumentException(
+                    "Duplicate schema descriptor path: " + descriptor.path());
+            }
+        }
+        List<ToolDescriptor> ordered = new ArrayList<>(byPath.values());
+        ordered.sort(Comparator.comparing(ToolDescriptor::path));
+        return List.copyOf(ordered);
     }
 
     // ==================================================================
@@ -435,6 +467,14 @@ public class AnnotationScanner {
     /** Describes an MCP tool for schema generation. */
     public record ToolDescriptor(String path, String method, String description,
             String category, String categoryDescription, List<ParamDescriptor> params) {
+
+        /** MCP-visible name derived deterministically from the HTTP path. */
+        public String toolName() {
+            if (path == null || path.isEmpty() || !path.startsWith("/")) {
+                throw new IllegalStateException("Tool path must begin with '/': " + path);
+            }
+            return path.substring(1).replace('/', '_');
+        }
 
         /** Serialize to JSON. */
         public String toJson() {

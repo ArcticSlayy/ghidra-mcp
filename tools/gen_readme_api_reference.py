@@ -53,10 +53,11 @@ CATEGORY_SECTIONS: dict[str, tuple[str, str]] = {
     "script": ("Scripting", ""),
     "server": ("Ghidra Server & Version Control", ""),
     "debugger": (
-        "Debugger (Ghidra TraceRmi — GUI only)",
-        "On Windows hosts where the bridge's WinDbg debugger proxy is active"
-        " (`GHIDRA_DEBUGGER_URL`), colliding names get a `_2` suffix"
-        " (e.g. `debugger_status_2`).",
+        "Debugger (native Ghidra TraceRMI — GUI only)",
+        "These `debugger_*` tools drive Ghidra's own trace, snapshots, Dynamic "
+        "Listing, mappings, and logical breakpoints. The optional standalone "
+        "WinDbg diagnostic fallback is separately named `windbg_*`, so it "
+        "cannot shadow this native tool family.",
     ),
     "system": ("System", ""),
 }
@@ -110,7 +111,7 @@ def render_api_reference(endpoints_json: Path = ENDPOINTS_JSON) -> str:
     lines = [
         BEGIN_MARKER,
         "",
-        f"{total} MCP tools backed by HTTP endpoints, grouped by catalog category. "
+        f"{total} catalogued HTTP endpoint contracts, grouped by category. "
         "Generated from [tests/endpoints.json](tests/endpoints.json) by "
         "`python -m tools.gen_readme_api_reference --write`; the live schema at "
         "`/mcp/schema` is authoritative at runtime. Usage patterns: "
@@ -134,9 +135,10 @@ def render_api_reference(endpoints_json: Path = ENDPOINTS_JSON) -> str:
         "### Bridge Static Tools",
         "",
         "Defined in the Python bridge itself (instance discovery, tool-group "
-        "management); always available even before a Ghidra connection. The "
-        "bridge also proxies 22 `debugger_*` WinDbg tools when "
-        "`GHIDRA_DEBUGGER_URL` points at the standalone debugger server.",
+        "management); always available even before a Ghidra connection. On "
+        "Windows, the bridge can additionally expose 31 `windbg_*` diagnostic "
+        "fallback tools only when `GHIDRA_DEBUGGER_TOOLS=1` and an authenticated "
+        "loopback `GHIDRA_DEBUGGER_URL` passes its health probe.",
         "",
     ]
     for name in static_names:

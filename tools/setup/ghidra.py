@@ -30,8 +30,38 @@ REQUIRED_GHIDRA_JARS: tuple[tuple[str, str], ...] = (
     ("Decompiler", "Ghidra/Features/Decompiler/lib/Decompiler.jar"),
     ("Docking", "Ghidra/Framework/Docking/lib/Docking.jar"),
     ("Generic", "Ghidra/Framework/Generic/lib/Generic.jar"),
+    ("bcpkix-jdk18on", "Ghidra/Framework/Generic/lib/bcpkix-jdk18on-1.84.jar"),
+    ("bcprov-jdk18on", "Ghidra/Framework/Generic/lib/bcprov-jdk18on-1.84.jar"),
+    ("bcutil-jdk18on", "Ghidra/Framework/Generic/lib/bcutil-jdk18on-1.84.jar"),
+    ("commons-codec", "Ghidra/Framework/Generic/lib/commons-codec-1.18.0.jar"),
+    (
+        "commons-collections4",
+        "Ghidra/Framework/Generic/lib/commons-collections4-4.1.jar",
+    ),
+    (
+        "commons-compress",
+        "Ghidra/Framework/Generic/lib/commons-compress-1.27.1.jar",
+    ),
+    ("commons-io", "Ghidra/Framework/Generic/lib/commons-io-2.19.0.jar"),
+    ("commons-lang3", "Ghidra/Framework/Generic/lib/commons-lang3-3.20.0.jar"),
+    ("commons-text", "Ghidra/Framework/Generic/lib/commons-text-1.10.0.jar"),
+    ("failureaccess", "Ghidra/Framework/Generic/lib/failureaccess-1.0.1.jar"),
+    ("guava", "Ghidra/Framework/Generic/lib/guava-32.1.3-jre.jar"),
+    ("log4j-api", "Ghidra/Framework/Generic/lib/log4j-api-2.25.4.jar"),
+    ("log4j-core", "Ghidra/Framework/Generic/lib/log4j-core-2.25.4.jar"),
     ("Project", "Ghidra/Framework/Project/lib/Project.jar"),
     ("SoftwareModeling", "Ghidra/Framework/SoftwareModeling/lib/SoftwareModeling.jar"),
+    (
+        "antlr-runtime",
+        "Ghidra/Framework/SoftwareModeling/lib/antlr-runtime-3.5.2.jar",
+    ),
+    ("isorelax", "Ghidra/Framework/SoftwareModeling/lib/isorelax-20050913.jar"),
+    ("msv", "Ghidra/Framework/SoftwareModeling/lib/msv-20050913.jar"),
+    (
+        "relaxngDatatype",
+        "Ghidra/Framework/SoftwareModeling/lib/relaxngDatatype-20050913.jar",
+    ),
+    ("xsdlib", "Ghidra/Framework/SoftwareModeling/lib/xsdlib-20050913.jar"),
     ("Utility", "Ghidra/Framework/Utility/lib/Utility.jar"),
     ("Gui", "Ghidra/Framework/Gui/lib/Gui.jar"),
     ("FileSystem", "Ghidra/Framework/FileSystem/lib/FileSystem.jar"),
@@ -41,11 +71,13 @@ REQUIRED_GHIDRA_JARS: tuple[tuple[str, str], ...] = (
     ("PDB", "Ghidra/Features/PDB/lib/PDB.jar"),
     ("FunctionID", "Ghidra/Features/FunctionID/lib/FunctionID.jar"),
     ("Help", "Ghidra/Framework/Help/lib/Help.jar"),
+    ("javahelp", "Ghidra/Framework/Help/lib/javahelp-2.0.05.jar"),
     ("Debugger-api", "Ghidra/Debug/Debugger-api/lib/Debugger-api.jar"),
     (
         "Framework-TraceModeling",
         "Ghidra/Debug/Framework-TraceModeling/lib/Framework-TraceModeling.jar",
     ),
+    ("ProposedUtils", "Ghidra/Debug/ProposedUtils/lib/ProposedUtils.jar"),
     (
         "Debugger-rmi-trace",
         "Ghidra/Debug/Debugger-rmi-trace/lib/Debugger-rmi-trace.jar",
@@ -72,7 +104,6 @@ BENCHMARK_DEPLOY_TEST_MODES = {
     "benchmark-read",
     "benchmark-write",
     "release",
-    "debugger-live",
     "multi-program",
 }
 SMOKE_REQUIRED_TOOLS = {
@@ -91,7 +122,9 @@ SMOKE_REQUIRED_TOOLS = {
     "create_struct",
     "get_struct_layout",
     "list_open_programs",
-    "debugger/launch",
+    "debugger/capabilities",
+    "debugger/processes",
+    "debugger/attach",
 }
 RELEASE_CONTRACT_TOOLS = SMOKE_REQUIRED_TOOLS | {
     "analysis_status",
@@ -105,7 +138,6 @@ RELEASE_CONTRACT_TOOLS = SMOKE_REQUIRED_TOOLS | {
     "list_imports",
     "list_exports",
     "list_strings",
-    "debugger/launch",
     "debugger/status",
     "debugger/modules",
 }
@@ -680,13 +712,6 @@ def _terminate_process(pid: int) -> None:
         os.kill(pid, signal.SIGKILL)
 
 
-def _terminate_processes_by_name(process_name: str) -> None:
-    if os.name == "nt":
-        subprocess.run(["taskkill", "/IM", process_name, "/F"], check=False)
-        return
-    subprocess.run(["pkill", "-f", process_name], check=False)
-
-
 def _project_state_path_from_gpr(project_path: str) -> Path | None:
     if not project_path:
         return None
@@ -952,7 +977,6 @@ def _close_and_delete_project_file(repo_root: Path, mcp_url: str, program_path: 
 def reset_benchmark_fixture(repo_root: Path, mcp_url: str) -> None:
     benchmark_dll = repo_root / DEFAULT_BENCHMARK_DLL
     benchmark_debug_exe = repo_root / DEFAULT_BENCHMARK_DEBUG_EXE
-    _terminate_processes_by_name("BenchmarkDebug.exe")
     if not benchmark_dll.is_file() or not benchmark_debug_exe.is_file():
         print("Benchmark binary output missing; building it now.")
         subprocess.run(
@@ -1402,131 +1426,35 @@ def run_multi_program_targeting_test(repo_root: Path, mcp_url: str) -> None:
     print("Multi-program targeting test passed.")
 
 
-class DebuggerLiveTestSkipped(Exception):
-    """Raised by run_debugger_live_test when the test cannot run on this
-    machine because a prerequisite is missing (Windows-only,
-    BenchmarkDebug.exe absent, dbgeng backend unavailable, etc.).
+class DebuggerLiveQualificationRequired(RuntimeError):
+    """Raised when controlled native-debugger evidence is unavailable.
 
-    Distinct from RuntimeError so the release regression tier can
-    distinguish "this test couldn't run" from "this test ran and
-    failed." The deploy script catches it and prints a SKIPPED line
-    rather than failing the whole release gate.
+    An explicitly requested ``debugger-live`` or ``release`` gate must never
+    turn missing evidence into a successful qualification. Ordinary deploys
+    do not request either gate and are unaffected.
     """
 
 
-# Substrings in a /debugger/launch error payload that indicate an
-# environmental setup gap (missing WDK, dbgeng wiring, etc.) rather
-# than a real regression. Each is observed in production logs:
-#
-#   * "dbgeng (.bat)': null"        — backend never came up
-#   * "ghidratrace"                 — Python TraceRmi package mismatch
-#   * "BenchmarkDebug.exe"          — taskkill stub couldn't find a
-#                                     prior instance; means dbgeng never
-#                                     launched anything in the first place
-#   * "Could not load dbgeng"       — WDK not installed
-_DEBUGGER_LAUNCH_SKIP_HINTS = (
-    "dbgeng (.bat)': null",
-    "ghidratrace",
-    "could not load dbgeng",
-    "dbgeng.dll",
-    "no debugger backend",
-)
-
-
 def run_debugger_live_test(repo_root: Path, mcp_url: str) -> None:
+    """Refuse the retired unattended generic-launch debugger smoke path.
+
+    Native qualification now starts the controlled fixture independently,
+    discovers the exact PID/path/start identity, binds the exact open Ghidra
+    project path, and proves target-preserving detach. The old helper could not
+    maintain those operator-visible boundaries and terminated by process name,
+    so deployment points to the dedicated acceptance workflow instead.
+    """
     if os.name != "nt":
-        raise DebuggerLiveTestSkipped(
-            "Debugger live regression is currently Windows-only."
+        raise DebuggerLiveQualificationRequired(
+            "Native debugger qualification requires the controlled Windows "
+            "x64 fixture workflow."
         )
-    benchmark_debug_exe = repo_root / DEFAULT_BENCHMARK_DEBUG_EXE
-    if not benchmark_debug_exe.is_file():
-        raise DebuggerLiveTestSkipped(
-            f"BenchmarkDebug.exe not found at {benchmark_debug_exe}. "
-            "Build the benchmark fixture or set up the WDK toolchain."
-        )
-
-    env_values = load_env_file(repo_root / ".env")
-    python_executable = (
-        os.environ.get("GHIDRA_DEBUGGER_PYTHON", "").strip()
-        or env_values.get("GHIDRA_DEBUGGER_PYTHON", "").strip()
+    raise DebuggerLiveQualificationRequired(
+        "The unattended generic-launch debugger smoke test was retired. "
+        "Run docs/DEBUGGER_MCP_WORKFLOW.md with the controlled x64 fixture, "
+        "strict debugger_attach identity fields, visible Ghidra trace evidence, "
+        "and target-preserving debugger_detach."
     )
-    launch_data: dict[str, object] = {
-        "program": DEFAULT_BENCHMARK_DEBUG_PROGRAM,
-        "executable_path": str(benchmark_debug_exe),
-        "args": "--seconds 180",
-        "cwd": str(benchmark_debug_exe.parent),
-        "timeout_seconds": 90,
-        "offer": "BATCH_FILE:local-dbgeng.bat",
-    }
-    if python_executable:
-        launch_data["python_executable"] = python_executable
-
-    try:
-        _status, launch = _mcp_request(
-            repo_root,
-            mcp_url,
-            "/debugger/launch",
-            data=launch_data,
-            method="POST",
-            timeout=120,
-        )
-        try:
-            _ensure_mcp_ok("/debugger/launch", launch)
-        except RuntimeError as launch_err:
-            # Classify the launch failure: a known-environmental cause
-            # (no WDK, ghidratrace version mismatch, dbgeng backend
-            # missing) becomes a skip; anything else is a real test
-            # failure that should bubble up.
-            msg = str(launch_err).lower()
-            if any(hint in msg for hint in _DEBUGGER_LAUNCH_SKIP_HINTS):
-                raise DebuggerLiveTestSkipped(
-                    f"Debugger backend unavailable on this machine: "
-                    f"{launch_err}. Install the Windows Debugger Toolkit "
-                    "(WDK) and ensure the matching ghidratrace wheel is "
-                    "installed against the active Python (see the "
-                    "`debugger` dependency group: `uv sync --group debugger`) "
-                    "to enable this test."
-                ) from launch_err
-            raise
-
-        deadline = time.monotonic() + 45
-        status_payload: object = {}
-        while time.monotonic() < deadline:
-            _status, status_payload = _mcp_request(
-                repo_root,
-                mcp_url,
-                "/debugger/status",
-                timeout=20,
-            )
-            _ensure_mcp_ok("/debugger/status", status_payload)
-            if (
-                isinstance(status_payload, dict)
-                and status_payload.get("trace_active") is True
-                and status_payload.get("target_connected") is True
-                and status_payload.get("thread")
-            ):
-                break
-            time.sleep(2)
-        else:
-            raise RuntimeError(f"Debugger did not report an active target: {status_payload}")
-
-        for path, params in (
-            ("/debugger/traces", {}),
-            ("/debugger/modules", {}),
-            ("/debugger/registers", {}),
-            ("/debugger/stack_trace", {"depth": 8}),
-        ):
-            _status, payload = _mcp_request(
-                repo_root,
-                mcp_url,
-                path,
-                params=params,
-                timeout=30,
-            )
-            _ensure_mcp_ok(path, payload)
-        print("Debugger live test passed: launched BenchmarkDebug.exe and read trace state.")
-    finally:
-        _terminate_processes_by_name("BenchmarkDebug.exe")
 
 
 def run_endpoint_catalog_test(repo_root: Path, mcp_url: str) -> None:
@@ -1916,19 +1844,15 @@ def run_benchmark_yaml_regression(repo_root: Path, mcp_url: str) -> None:
 
 
 def run_release_regression_tests(repo_root: Path, mcp_url: str) -> None:
+    # Qualify the advertised debugger surface before any benchmark import or
+    # project mutation. Missing controlled-fixture evidence is a nonzero gate.
+    run_debugger_live_test(repo_root, mcp_url)
     reset_benchmark_fixture(repo_root, mcp_url)
     run_selected_endpoint_contract_test(repo_root, mcp_url)
     run_benchmark_extended_read_test(repo_root, mcp_url)
     run_benchmark_yaml_regression(repo_root, mcp_url)
     run_multi_program_targeting_test(repo_root, mcp_url)
     run_negative_contract_test(repo_root, mcp_url)
-    try:
-        run_debugger_live_test(repo_root, mcp_url)
-    except DebuggerLiveTestSkipped as skip:
-        # Environmental prerequisite missing — don't fail the release
-        # gate. Surface the reason so the operator can decide whether to
-        # set up the toolchain locally before the next release cut.
-        print(f"SKIPPED debugger live test: {skip}")
     print("Release regression tier passed.")
 
 
@@ -1961,11 +1885,7 @@ def run_deploy_tests(repo_root: Path, mcp_url: str, test_modes: list[str]) -> No
         elif mode == "selected-contract":
             run_selected_endpoint_contract_test(repo_root, mcp_url)
         elif mode == "debugger-live":
-            reset_benchmark_fixture(repo_root, mcp_url)
-            try:
-                run_debugger_live_test(repo_root, mcp_url)
-            except DebuggerLiveTestSkipped as skip:
-                print(f"SKIPPED debugger live test: {skip}")
+            run_debugger_live_test(repo_root, mcp_url)
         elif mode == "release":
             run_release_regression_tests(repo_root, mcp_url)
 
@@ -1973,7 +1893,7 @@ def run_deploy_tests(repo_root: Path, mcp_url: str, test_modes: list[str]) -> No
 def _resolve_debugger_python(repo_root: Path) -> Path | None:
     """Find the Python interpreter Ghidra's debugger launchers actually use.
 
-    The Ghidra dbgeng / gdb / lldb launcher .bat / .sh scripts run
+    Ghidra debugger launcher scripts run
     ``"%OPT_PYTHON_EXE%" ...`` (defaulting to ``python``), and the
     GhidraMCP plugin propagates ``GHIDRA_DEBUGGER_PYTHON`` from .env into
     that variable when running the debugger live test. So the

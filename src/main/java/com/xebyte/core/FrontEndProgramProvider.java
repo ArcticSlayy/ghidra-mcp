@@ -50,6 +50,7 @@ public class FrontEndProgramProvider implements ProgramProvider {
     // held them all in memory until Ghidra ran out and dropped offline for hours.
     private final Map<String, Long> lastAccessNanos = new ConcurrentHashMap<>();
     private volatile Program currentProgram;
+    private final ThreadLocal<Program> exactProgramPin = new ThreadLocal<>();
     private final TaskMonitor monitor;
     private final Object consumer; // DomainObject consumer for release tracking
 
@@ -186,6 +187,10 @@ public class FrontEndProgramProvider implements ProgramProvider {
 
     @Override
     public Program getCurrentProgram() {
+        Program pinned = exactProgramPin.get();
+        if (pinned != null) {
+            return pinned.isClosed() ? null : pinned;
+        }
         // Check all running CodeBrowsers for a current program
         for (ProgramManager pm : findAllCodeBrowserProgramManagers()) {
             Program cbProgram = pm.getCurrentProgram();
@@ -205,7 +210,17 @@ public class FrontEndProgramProvider implements ProgramProvider {
         // behavior change. Only when the user opts in via the env var does
         // a Program whose DomainFile path is outside the configured prefix
         // get treated as not-found (returns null).
-        Program resolved = getProgramInternal(name);
+        Program pinned = exactProgramPin.get();
+        Program resolved;
+        if (pinned != null) {
+            resolved = !pinned.isClosed()
+                    && matchesExactIdentifier(pinned, name)
+                ? pinned
+                : null;
+        }
+        else {
+            resolved = getProgramInternal(name);
+        }
         if (resolved == null) return null;
         SecurityConfig sc = SecurityConfig.getInstance();
         if (!sc.hasProjectFolderScope()) return resolved;
@@ -216,6 +231,43 @@ public class FrontEndProgramProvider implements ProgramProvider {
             "Project-folder scope guard: refusing program at '" + path
             + "' (request='" + name + "', scope='" + sc.getProjectFolderScope() + "')");
         return null;
+    }
+
+    /**
+     * Pin one exact Program identity for all provider lookups on the current
+     * request thread. This is used by direct GUI batch routes after exact,
+     * open-only selection so their downstream services cannot fuzzy-match or
+     * auto-open a different Program between validation and mutation.
+     */
+    public AutoCloseable pinExactProgram(Program program) {
+        if (program == null || program.isClosed()) {
+            throw new IllegalArgumentException(
+                "Exact program must be non-null and open");
+        }
+        Program previous = exactProgramPin.get();
+        exactProgramPin.set(program);
+        return () -> {
+            if (previous == null) {
+                exactProgramPin.remove();
+            }
+            else {
+                exactProgramPin.set(previous);
+            }
+        };
+    }
+
+    private static boolean matchesExactIdentifier(
+            Program program, String identifier) {
+        if (identifier == null || identifier.trim().isEmpty()) {
+            return false;
+        }
+        String requested = identifier.trim();
+        DomainFile domainFile = program.getDomainFile();
+        String projectPath = domainFile != null
+            ? domainFile.getPathname()
+            : null;
+        return requested.equals(projectPath)
+            || requested.equals(program.getName());
     }
 
     /**

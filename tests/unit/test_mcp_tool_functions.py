@@ -171,6 +171,33 @@ class TestPostToolDispatch(unittest.TestCase):
         )
 
     @patch("bridge_mcp_ghidra.dispatch.dispatch_post")
+    def test_direct_gui_batches_do_not_advertise_false_dry_run(self, mock_post):
+        from bridge_mcp_ghidra import _build_tool_function
+
+        mock_post.return_value = '{"success": true}'
+        schemas = {
+            "/batch_apply_documentation": {
+                "properties": {
+                    "program": {"type": "string", "source": "body"},
+                    "address": {"type": "string", "source": "body"},
+                },
+                "required": ["program", "address"],
+            },
+            "/batch_set_variable_types": {
+                "properties": {
+                    "program": {"type": "string", "source": "body"},
+                    "function_address": {"type": "string", "source": "body"},
+                    "variable_types": {"type": "object", "source": "body"},
+                },
+                "required": ["program", "function_address", "variable_types"],
+            },
+        }
+
+        for endpoint, schema in schemas.items():
+            fn = _build_tool_function(endpoint, "POST", schema)
+            self.assertNotIn("dry_run", inspect.signature(fn).parameters)
+
+    @patch("bridge_mcp_ghidra.dispatch.dispatch_post")
     def test_schema_declared_query_dry_run_does_not_duplicate_signature(self, mock_post):
         from bridge_mcp_ghidra import _build_tool_function
         mock_post.return_value = '{"dry_run": true}'

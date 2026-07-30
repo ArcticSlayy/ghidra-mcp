@@ -71,19 +71,40 @@ Pass one or more `--test` values to `python -m tools.setup deploy`.
 | `benchmark-write` | Imports/resets benchmark, writes test metadata | Runs reversible write smoke checks against the benchmark. |
 | `multi-program` | Imports/resets benchmark | Confirms project-path targeting works when multiple programs are open. |
 | `negative-contract` | Imports/resets benchmark | Asserts important error cases return actionable messages. |
-| `debugger-live` | Imports/resets benchmark, launches test process | Launches `BenchmarkDebug.exe` through MCP debugger endpoints and reads live trace state. |
-| `release` | Imports/resets benchmark, writes test metadata, launches test process | Runs the release-grade suite. |
+| `debugger-live` | No automatic target or project mutation | Requires controlled-fixture evidence. The runner cannot safely recreate or import that evidence, so it exits nonzero and directs the operator to the manual qualification procedure even when a dated manual qualification exists. |
+| `release` | No mutation before debugger qualification; then imports/resets benchmark | Requires debugger-live qualification first, then runs the release-grade offline/live-schema and benchmark suite. Missing debugger evidence is never treated as a passing release. |
 
-The `release` tier currently runs:
+The `release` tier currently requires:
 
-1. Benchmark reset/import.
-2. Selected endpoint contract checks.
-3. Extended benchmark read checks.
-4. Multi-program targeting checks.
-5. Negative/error-shape checks.
-6. Debugger live launch/status/module/register/stack checks.
+1. Controlled native debugger qualification. The current unattended runner
+   deliberately exits nonzero and points to `docs/DEBUGGER_MCP_WORKFLOW.md`;
+   it does not reproduce the unsafe retired generic-launch test.
+2. Benchmark reset/import, only after debugger qualification succeeds.
+3. Selected endpoint contract checks.
+4. Extended benchmark read checks.
+5. Multi-program targeting checks.
+6. Negative/error-shape checks.
 
 Default deploy also runs the schema smoke check before any selected tier.
+
+## Debugger qualification evidence
+
+The debugger lane has four distinct evidence levels. Keep them separate in
+release notes and handoffs:
+
+| Status | Evidence required | Not a substitute for |
+|--------|-------------------|----------------------|
+| **Implemented** | Source, catalog, and schemas. | Any running Ghidra or debugger proof. |
+| **Offline-tested** | Deterministic build, unit, and Pester checks. | A native trace. |
+| **Isolated-runtime-proven** | Schema-2 run state with exact CIM creation-time ticks, strict `18089` listener ownership, start/stop evidence, and optional hold-open evidence. | Attach, mapping, breakpoint, or execution-control proof. |
+| **Live-qualified** | Controlled-fixture native TraceRMI evidence covering the complete workflow in `docs/DEBUGGER_MCP_WORKFLOW.md`. | Deferred debugger capabilities. |
+
+`debugger-live` intentionally exits nonzero because the unattended runner
+cannot safely recreate or authenticate manual controlled-fixture evidence. The
+accepted 2026-07-29 dated report establishes its recorded versioned scope, but
+does not turn a later unattended invocation green. A passing build, Pester
+suite, configuration parse, or `-HoldOpen` run does not satisfy that gate. Only
+the final row can satisfy the debugger portion of a release claim.
 
 When a benchmark tier runs, deploy temporarily enables the `/prompt_policy`
 endpoint. This narrowly-scoped prompt policy only responds to known automation
@@ -117,10 +138,18 @@ windows do not trigger first-open dialogs before MCP is ready.
 This reset is why benchmark tiers are opt-in: users should not get a test binary
 added to their project merely because they deployed the extension.
 
-The debugger live tier is Windows-only today and uses Ghidra's Trace RMI
-debugger launcher. If the default Python on `PATH` is not compatible with the
-Ghidra debugger wheels, set `GHIDRA_DEBUGGER_PYTHON` in local `.env` to the
-Python executable Ghidra should use for debugger launches.
+Native debugger qualification is Windows-only today and is intentionally
+separate from unattended deploy tests. Follow `docs/DEBUGGER_MCP_WORKFLOW.md`:
+start the isolated schema-2 runtime, use only the strict direct-TCP `18089`
+client configuration, and start the owned x64 fixture independently with a
+bounded lifetime. Record its exact PID/path/start identity, use bounded
+`debugger_attach`, capture real Ghidra trace evidence, prove EXE and DLL
+mappings with their exact `trace_module_path` values, and prove
+target-preserving `debugger_detach`. Start Ghidra through the owner-controlled
+launcher that sets both `GHIDRA_DEBUGGER_PYTHON` and
+`GHIDRA_DEBUGGER_WINDBG_DIR`; MCP callers cannot override either runtime path,
+and an arbitrary Python from `PATH` is not accepted. Retain the dated evidence
+record, fixture hashes, command exit status, UI snapshots, and cleanup proof.
 
 ## GitHub Actions
 

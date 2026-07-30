@@ -40,7 +40,7 @@ def test_resolve_windbg_dir_skips_invalid_env_when_sdk_candidate_is_valid(tmp_pa
 
 
 def test_resolve_windbg_dir_caches_store_install(tmp_path):
-    store_install = create_dbg_dir(tmp_path / "store")
+    store_install = create_dbg_dir(tmp_path / "Microsoft.WinDbg_1.2.3.4_x64__test" / "amd64")
     localappdata = tmp_path / "localappdata"
     localappdata.mkdir()
 
@@ -51,9 +51,10 @@ def test_resolve_windbg_dir_caches_store_install(tmp_path):
         localappdata=localappdata,
     )
 
-    assert result == localappdata / "ghidra_mcp_pybag_cache"
+    assert result == (localappdata / "GhidraMCP" / "windbg" / store_install.parent.name)
     assert has_required_dbgeng_dlls(result)
-    assert (result / "version.txt").read_text(encoding="utf-8") == str(store_install)
+    for dll_name in ("dbgeng.dll", "dbghelp.dll", "dbgmodel.dll"):
+        assert (result / dll_name).read_text(encoding="utf-8") == dll_name
 
 
 def test_ensure_windbg_dir_updates_environment(tmp_path):

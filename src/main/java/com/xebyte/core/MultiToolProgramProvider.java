@@ -33,8 +33,19 @@ public class MultiToolProgramProvider implements ProgramProvider {
         List<ProgramManager> managers = new ArrayList<>();
         Set<PluginTool> seen = Collections.newSetFromMap(new IdentityHashMap<>());
 
-        // Check registered tools first
-        for (PluginTool tool : tools.values()) {
+        // Check the selected tool first, then use a stable identity order.
+        // ConcurrentHashMap iteration is deliberately not an ownership policy.
+        List<Map.Entry<String, PluginTool>> registered =
+                new ArrayList<>(tools.entrySet());
+        String activeId = activeToolId.get();
+        registered.sort(
+            Comparator.<Map.Entry<String, PluginTool>, Boolean>
+                comparing(entry ->
+                    !entry.getKey().equals(activeId))
+                .thenComparing(Map.Entry::getKey));
+        for (Map.Entry<String, PluginTool> entry :
+                registered) {
+            PluginTool tool = entry.getValue();
             seen.add(tool);
             ProgramManager pm = tool.getService(ProgramManager.class);
             if (pm != null) managers.add(pm);
@@ -184,7 +195,10 @@ public class MultiToolProgramProvider implements ProgramProvider {
             PluginTool t = tools.get(id);
             if (t != null) return t;
         }
-        var iter = tools.values().iterator();
-        return iter.hasNext() ? iter.next() : null;
+        return tools.entrySet().stream()
+                .sorted(Map.Entry.comparingByKey())
+                .map(Map.Entry::getValue)
+                .findFirst()
+                .orElse(null);
     }
 }

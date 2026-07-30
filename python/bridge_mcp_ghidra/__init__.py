@@ -76,6 +76,16 @@ from .discovery import (  # noqa: F401
     discover_instances,
 )
 from .schema import _normalize_tool_def_names, _parse_schema  # noqa: F401
+from .tool_annotations import (  # noqa: F401
+    MUTATING_GET_TOOL_NAMES,
+    NATIVE_DEBUGGER_TOOL_ANNOTATIONS,
+    NONDESTRUCTIVE_STATIC_TOOL_NAMES,
+    READ_ONLY_GET_TOOL_NAMES,
+    READ_ONLY_POST_TOOL_NAMES,
+    READ_ONLY_STATIC_TOOL_NAMES,
+    dynamic_tool_annotations,
+    static_tool_annotations,
+)
 from .dispatch import (  # noqa: F401
     _ensure_connected,
     _try_reconnect,
@@ -106,12 +116,18 @@ from .static_tools import (  # noqa: F401
 )
 from .debugger import (  # noqa: F401
     _DEBUGGER_ACTIVE,
+    _debugger_backend_reachable,
     _debugger_enabled,
     _debugger_request,
     _debugger_tool,
+    debugger_address_map,
     debugger_attach,
+    debugger_capabilities,
+    debugger_capture_stop,
     debugger_continue,
     debugger_detach,
+    debugger_find_processes,
+    debugger_interrupt,
     debugger_list_breakpoints,
     debugger_modules,
     debugger_read_args,
@@ -119,9 +135,13 @@ from .debugger import (  # noqa: F401
     debugger_registers,
     debugger_remove_breakpoint,
     debugger_resolve_ordinal,
+    debugger_run_until_stop,
+    debugger_runtime_to_static,
+    debugger_set_exception_passthrough,
     debugger_set_breakpoint,
     debugger_stack_trace,
     debugger_status,
+    debugger_static_to_runtime,
     debugger_step_into,
     debugger_step_over,
     debugger_trace_function,

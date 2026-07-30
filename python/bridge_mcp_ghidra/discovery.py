@@ -6,6 +6,11 @@ import json
 from . import state
 from . import transport
 from . import validation
+from .isolation import (
+    fetch_strict_instance_info,
+    strict_server_url,
+    strict_url_enabled,
+)
 from .config import DEFAULT_TCP_PORT, TCP_PORT_SCAN_RANGE, logger
 
 
@@ -28,6 +33,11 @@ def discover_instances() -> list[dict]:
     side knows about `$TMPDIR`. A socket discovered under one candidate dir
     is de-duplicated by absolute path.
     """
+    if strict_url_enabled():
+        # Qualification mode must not enumerate socket directories, delete
+        # stale socket files, or probe the legacy TCP range.
+        return []
+
     seen_paths: set[str] = set()
     instances: list[dict] = []
     uds_ok = transport.uds_supported()
@@ -97,6 +107,9 @@ def _iter_tcp_instances(start_port: int = DEFAULT_TCP_PORT,
     Uses http.client (stdlib) rather than `requests` to keep the bridge's
     dependency footprint minimal -- see test_project_consistency.
     """
+    if strict_url_enabled():
+        return
+
     for port in range(start_port, start_port + range_size):
         url = f"http://127.0.0.1:{port}"
         try:
@@ -167,6 +180,22 @@ def discover_active_tcp_instance() -> dict | None:
     """Return the active TCP fallback connection as an instance-like record."""
     if state._transport_mode != "tcp" or not state._active_tcp:
         return None
+    if strict_url_enabled():
+        try:
+            if state._active_tcp != strict_server_url():
+                return None
+            strict_info = fetch_strict_instance_info(
+                state._active_tcp,
+                timeout=5,
+            )
+        except Exception:
+            return None
+        return {
+            "transport": "tcp",
+            "url": state._active_tcp,
+            "discovery": "strict-active-tcp",
+            **strict_info,
+        }
 
     info: dict = {
         "transport": "tcp",

@@ -10,6 +10,14 @@ release notes for Ghidra MCP.
 - Read `PROJECT_STRUCTURE.md` for the current layout of the codebase and where
   major subsystems live.
 - Read `TESTING.md` for local, CI, and live Ghidra release-regression testing.
+- Read `DEBUGGER_MCP_WORKFLOW.md` for native TraceRMI debugger identity,
+  breakpoint, run-control, cleanup, and qualification rules.
+- Read `OPENCODE_GHIDRA_WORKFLOW.md` for the cost-aware OpenCode client profile
+  and permission/evidence boundary.
+- Read `MCP_TOOL_SAFETY.md` before approving state-changing MCP calls.
+- Read `REVERSE_ENGINEERING_RESEARCH.md` for the static/dynamic analysis
+  evidence workflow.
+- Read `qualification/` for dated accepted and failed live evidence.
 - Read `NAMING_CONVENTIONS.md` for naming and file-layout guidance.
 - Read `releases/README.md` for version-specific release notes.
 - Read `project-management/FUNDABLE_ROADMAP.md` for the draft community
@@ -40,12 +48,17 @@ docs/
 ├── JAVA_HANDLER_REFACTORING.md
 ├── MAVEN_VERSION_MANAGEMENT.md
 ├── MULTI_PROGRAM_SUPPORT_ANALYSIS.md
+├── DEBUGGER_MCP_WORKFLOW.md
+├── MCP_TOOL_SAFETY.md
+├── OPENCODE_GHIDRA_WORKFLOW.md
+├── REVERSE_ENGINEERING_RESEARCH.md
 ├── QUICK_REFERENCE_SCRIPTS.md
 ├── SESSION_SUMMARY_DOCUMENTATION_SYSTEM.md
 ├── WORKFLOW_DOCUMENTATION_PROPAGATION.md
 ├── ORGANIZATION_SUMMARY.md
 ├── project-management/
 ├── prompts/
+├── qualification/
 └── releases/
 ```
 

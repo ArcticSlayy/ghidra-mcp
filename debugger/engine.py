@@ -57,7 +57,13 @@ def _module_info_from_pybag_entry(raw_module: Any) -> ModuleInfo:
             image_path = str(name_info[0]) if len(name_info) > 0 and name_info[0] else ""
             short_name = str(name_info[1]) if len(name_info) > 1 and name_info[1] else ""
             loaded_name = str(name_info[2]) if len(name_info) > 2 and name_info[2] else ""
-            name = short_name or os.path.basename(image_path) or os.path.basename(loaded_name) or image_path or str(name_info)
+            name = (
+                short_name
+                or os.path.basename(image_path)
+                or os.path.basename(loaded_name)
+                or image_path
+                or str(name_info)
+            )
         else:
             name = str(name_info)
 
@@ -120,8 +126,10 @@ def _is_wow64_module_name(name: str) -> bool:
 # AllDbg — combined user/kernel debugger base (from ghidradbg/util.py)
 # ---------------------------------------------------------------------------
 
+
 class AllDbg(pydbg.DebuggerBase):
     """Composite debugger class that borrows user-mode methods."""
+
     proc_list = userdbg.UserDbg.proc_list
     ps = userdbg.UserDbg.ps
     pids_by_name = userdbg.UserDbg.pids_by_name
@@ -134,6 +142,7 @@ class AllDbg(pydbg.DebuggerBase):
 # ---------------------------------------------------------------------------
 # Threading primitives (from ghidradbg/util.py:90-186)
 # ---------------------------------------------------------------------------
+
 
 class _WorkItem:
     __slots__ = ("future", "fn", "args", "kwargs")
@@ -156,8 +165,7 @@ class _WorkItem:
 class _Worker(threading.Thread):
     """Daemon thread that owns the dbgeng COM apartment."""
 
-    def __init__(self, init_fn: Callable, work_queue: queue.SimpleQueue,
-                 dispatch_fn: Callable):
+    def __init__(self, init_fn: Callable, work_queue: queue.SimpleQueue, dispatch_fn: Callable):
         super().__init__(name="DbgEngWorker", daemon=True)
         self.init_fn = init_fn
         self.work_queue = work_queue
@@ -191,6 +199,7 @@ class WrongThreadException(Exception):
 # Event callbacks
 # ---------------------------------------------------------------------------
 
+
 class EngineEventHandler:
     """Receives dbgeng events and forwards to registered listeners."""
 
@@ -214,6 +223,7 @@ class EngineEventHandler:
 # DebugEngine — main API
 # ---------------------------------------------------------------------------
 
+
 class DebugEngine:
     """
     Wraps pybag's dbgeng with proper COM threading.
@@ -236,10 +246,10 @@ class DebugEngine:
         # and it doesn't conclude a debugger is present. Off by default so
         # attach/normal debugging behave as usual.
         self._pass_exceptions = False
-        self._call_guard = False   # True during an in-process call (crash-guard)
-        self._call_fault = None     # exception code caught during a guarded call
+        self._call_guard = False  # True during an in-process call (crash-guard)
+        self._call_fault = None  # exception code caught during a guarded call
         self._call_ret_catch = None  # ret_catch address during an in-process call
-        self._stepping = False       # True while a single-step is in flight
+        self._stepping = False  # True while a single-step is in flight
         # Addresses of breakpoints WE planted, so the exception filter can tell
         # our own int3s (which dbgeng must own) from the target's anti-debug int3
         # flood (which must pass through to its SEH). _bp_id_to_addr keeps the set
@@ -249,8 +259,7 @@ class DebugEngine:
 
         # Work queue and worker thread
         self._work_queue: queue.SimpleQueue = queue.SimpleQueue()
-        self._thread = _Worker(self._init_dbgeng, self._work_queue,
-                               self._dispatch_events)
+        self._thread = _Worker(self._init_dbgeng, self._work_queue, self._dispatch_events)
         self._thread.start()
 
         # Wait for worker to be ready
@@ -274,8 +283,8 @@ class DebugEngine:
         """Access the dbgeng base — only from the worker thread."""
         if threading.current_thread() is not self._thread:
             raise WrongThreadException(
-                f"dbgeng access from {threading.current_thread().name}, "
-                f"must be {self._thread.name}")
+                f"dbgeng access from {threading.current_thread().name}, " f"must be {self._thread.name}"
+            )
         if self._protected_base is None:
             raise RuntimeError("dbgeng not initialized")
         return self._protected_base
@@ -305,11 +314,13 @@ class DebugEngine:
 
     def eng_thread(self, func: C) -> C:
         """Decorator: ensures func runs on the engine thread."""
+
         @functools.wraps(func)
         def wrapper(*args, **kwargs) -> Any:
             if threading.current_thread() is self._thread:
                 return func(*args, **kwargs)
             return self._run_on_engine(func, *args, **kwargs)
+
         return cast(C, wrapper)
 
     # -- Process management ------------------------------------------------
@@ -343,12 +354,17 @@ class DebugEngine:
         try:
             pid = int(target)
         except ValueError:
-            matches = base.pids_by_name(target)
+            matches = self._find_processes_by_name_impl(target)
             if not matches:
                 raise RuntimeError(f"No process found matching '{target}'")
-            pid = _normalize_pid_match(matches[0])
-            if isinstance(matches[0], tuple) and len(matches[0]) > 1:
-                target_name = os.path.basename(str(matches[0][1])) or str(matches[0][1])
+            if len(matches) > 1:
+                candidates = ", ".join(str(match["pid"]) for match in matches)
+                raise RuntimeError(
+                    f"Process name '{target}' is ambiguous. Matching PIDs: "
+                    f"{candidates}. Attach with an explicit PID."
+                )
+            pid = int(matches[0]["pid"])
+            target_name = str(matches[0]["name"])
 
         logger.info(f"Attaching to PID {pid}...")
         try:
@@ -364,9 +380,7 @@ class DebugEngine:
             self._target_name = None
             self._state = DebuggerState.DETACHED
             self._executing = False
-            raise RuntimeError(
-                f"Attached to PID {pid} but the target never became queryable: {exc}"
-            ) from exc
+            raise RuntimeError(f"Attached to PID {pid} but the target never became queryable: {exc}") from exc
 
         self._target_pid = pid
         self._is_wow64 = self._detect_wow64_target(modules)
@@ -479,17 +493,18 @@ class DebugEngine:
 
         Returns immediately. Use wait_for_break() or poll status().
         """
+
         def _impl():
             self._require_stopped()
             self._state = DebuggerState.RUNNING
             self._executing = True
             try:
-                self._base._control.SetExecutionStatus(
-                    DbgEng.DEBUG_STATUS_GO)
+                self._base._control.SetExecutionStatus(DbgEng.DEBUG_STATUS_GO)
             except Exception as e:
                 self._state = DebuggerState.STOPPED
                 self._executing = False
                 raise
+
         self._run_on_engine(_impl)
         return {"state": "running"}
 
@@ -519,8 +534,7 @@ class DebugEngine:
             bomb_state["timed_out"] = True
             try:
                 if self._protected_base is not None:
-                    self._protected_base._control.SetInterrupt(
-                        DbgEng.DEBUG_INTERRUPT_ACTIVE)
+                    self._protected_base._control.SetInterrupt(DbgEng.DEBUG_INTERRUPT_ACTIVE)
             except Exception:
                 pass
 
@@ -528,7 +542,7 @@ class DebugEngine:
         timer.daemon = True
         timer.start()
         try:
-            self._base.go()   # SetExecutionStatus(GO) + wait(WAIT_INFINITE)
+            self._base.go()  # SetExecutionStatus(GO) + wait(WAIT_INFINITE)
         finally:
             timer.cancel()
             self._state = DebuggerState.STOPPED
@@ -538,15 +552,13 @@ class DebugEngine:
             pc = self._read_pc_impl()
         except Exception:
             pass
-        return {"state": "stopped", "timeout": bomb_state["timed_out"],
-                "pc": f"0x{pc:08X}"}
+        return {"state": "stopped", "timeout": bomb_state["timed_out"], "pc": f"0x{pc:08X}"}
 
     def interrupt(self) -> dict:
         """Break into the debugger (interrupt execution)."""
         # interrupt() can be called from any thread
         if self._protected_base is not None:
-            self._protected_base._control.SetInterrupt(
-                DbgEng.DEBUG_INTERRUPT_ACTIVE)
+            self._protected_base._control.SetInterrupt(DbgEng.DEBUG_INTERRUPT_ACTIVE)
         self._state = DebuggerState.STOPPED
         self._executing = False
         return {"state": "stopped"}
@@ -624,8 +636,7 @@ class DebugEngine:
         # Fast path: not running our own call/step -> nothing of ours to protect
         # here; pass the flood without touching the COM record.
         if not (self._call_guard or self._stepping):
-            return (DbgEng.DEBUG_STATUS_GO_NOT_HANDLED
-                    if self._pass_exceptions else DbgEng.DEBUG_STATUS_NO_CHANGE)
+            return DbgEng.DEBUG_STATUS_GO_NOT_HANDLED if self._pass_exceptions else DbgEng.DEBUG_STATUS_NO_CHANGE
         # Mid call/step only (a bounded window): inspect minimally.
         code = self._exc_code(args)
         # single-step trap (incl. WOW64 WX86 variant) -> ours.
@@ -635,8 +646,7 @@ class DebugEngine:
         # breakpoint we planted; otherwise it's the flood -> pass it through.
         if code in (0x80000003, 0x4000001F):
             addr = self._exc_address(args)
-            if addr is None or addr == self._call_ret_catch \
-                    or addr in self._live_bp_addrs():
+            if addr is None or addr == self._call_ret_catch or addr in self._live_bp_addrs():
                 return DbgEng.DEBUG_STATUS_NO_CHANGE
         # A genuine FAULT (e.g. AV 0xC0000005) inside a guarded call must break
         # into the debugger so call_function can roll back, not reach the SEH.
@@ -834,9 +844,9 @@ class DebugEngine:
 
     # -- Breakpoint management ---------------------------------------------
 
-    def call_function(self, address: int, stack_args=None, registers=None,
-                      ret_catch: Optional[int] = None,
-                      timeout_ms: int = 8000) -> dict:
+    def call_function(
+        self, address: int, stack_args=None, registers=None, ret_catch: Optional[int] = None, timeout_ms: int = 8000
+    ) -> dict:
         """Call a function IN-PROCESS by hijacking the currently-stopped thread.
 
         Requires the target STOPPED at a breakpoint (valid thread context). Saves
@@ -850,12 +860,16 @@ class DebugEngine:
         passes the address in `registers`/`stack_args`. Returns
         {eax, edx, returned_to, timeout, ret_catch}. Verify returned_to==ret_catch.
         """
-        return self._run_on_engine(self._call_function_impl, int(address),
-                                   list(stack_args or []), dict(registers or {}),
-                                   ret_catch, int(timeout_ms))
+        return self._run_on_engine(
+            self._call_function_impl,
+            int(address),
+            list(stack_args or []),
+            dict(registers or {}),
+            ret_catch,
+            int(timeout_ms),
+        )
 
-    def _call_function_impl(self, address, stack_args, registers, ret_catch,
-                            timeout_ms):
+    def _call_function_impl(self, address, stack_args, registers, ret_catch, timeout_ms):
         # Mirrors the proven manual sequence exactly (no extra breakpoints, no
         # eflags write, no in-handler exception juggling) -- those additions
         # corrupted state and crashed the target. Recovery is the context
@@ -866,18 +880,16 @@ class DebugEngine:
         self._require_stopped()
         saved = {k.lower(): v for k, v in self._collect_registers_impl().items()}
         if "eip" not in saved or "esp" not in saved or saved["esp"] == 0:
-            raise RuntimeError("no valid thread context (esp/eip == 0) -- target "
-                               "not stopped at a real debug event")
+            raise RuntimeError("no valid thread context (esp/eip == 0) -- target " "not stopped at a real debug event")
         # SAFETY: refuse to set EIP outside a loaded module (executing unmapped
         # memory = guaranteed access violation). Best-effort; app-agnostic.
         try:
             mods = self._get_modules_impl()
-            if mods and not any(
-                    m.runtime_base <= int(address) < m.runtime_base + m.size
-                    for m in mods):
+            if mods and not any(m.runtime_base <= int(address) < m.runtime_base + m.size for m in mods):
                 raise RuntimeError(
                     f"target 0x{int(address):08X} is not in any loaded module -- "
-                    f"refusing to call (would execute unmapped memory)")
+                    f"refusing to call (would execute unmapped memory)"
+                )
         except RuntimeError:
             raise
         except Exception:
@@ -897,30 +909,25 @@ class DebugEngine:
         new_esp = saved["esp"] - 4 * (len(stack_args) + 1)
         self._base.write(new_esp, ret_catch.to_bytes(4, "little"))
         for i, a in enumerate(stack_args):
-            self._base.write(new_esp + 4 + 4 * i,
-                             (int(a) & 0xFFFFFFFF).to_bytes(4, "little"))
+            self._base.write(new_esp + 4 + 4 * i, (int(a) & 0xFFFFFFFF).to_bytes(4, "little"))
         temp_bp_id = None
         self._call_ret_catch = ret_catch
         self._call_fault = None
-        self._call_guard = True   # arm crash-guard + "our int3" recognition
+        self._call_guard = True  # arm crash-guard + "our int3" recognition
         try:
             if ret_catch not in self._our_bp_addrs:
-                temp_bp_id = self._set_breakpoint_impl(
-                    ret_catch, BreakpointType.SOFTWARE, False, None)
+                temp_bp_id = self._set_breakpoint_impl(ret_catch, BreakpointType.SOFTWARE, False, None)
             # set register args + esp + eip, then run to the return-catch
             with self._wow64_x86_context():
                 for name, val in registers.items():
-                    self._base.reg._set_register(name.lower(),
-                                                 int(val) & 0xFFFFFFFF)
+                    self._base.reg._set_register(name.lower(), int(val) & 0xFFFFFFFF)
                 self._base.reg._set_register("esp", new_esp)
                 self._base.reg._set_register("eip", int(address))
             res = self._go_wait_impl(timeout_ms)
-            out = {k.lower(): v
-                   for k, v in self._collect_registers_impl().items()}
+            out = {k.lower(): v for k, v in self._collect_registers_impl().items()}
             returned_to = out.get("eip", 0)
             fault = self._call_fault
-            faulted = (returned_to != ret_catch) or bool(res.get("timeout")) \
-                or fault is not None
+            faulted = (returned_to != ret_catch) or bool(res.get("timeout")) or fault is not None
         finally:
             self._call_guard = False
             self._call_ret_catch = None
@@ -932,8 +939,7 @@ class DebugEngine:
             # restore the saved context (same register set as the proven spike --
             # NO eflags), which also rolls the thread back on fault/timeout.
             with self._wow64_x86_context():
-                for name in ("eax", "ebx", "ecx", "edx", "esi", "edi",
-                             "esp", "ebp", "eip"):
+                for name in ("eax", "ebx", "ecx", "edx", "esi", "edi", "esp", "ebp", "eip"):
                     if name in saved:
                         self._base.reg._set_register(name, int(saved[name]))
         return {
@@ -946,17 +952,19 @@ class DebugEngine:
             "fault_code": (f"0x{fault:08X}" if fault is not None else None),
         }
 
-    def set_breakpoint(self, address: int,
-                       bp_type: BreakpointType = BreakpointType.SOFTWARE,
-                       oneshot: bool = False,
-                       handler: Optional[Callable] = None) -> int:
+    def set_breakpoint(
+        self,
+        address: int,
+        bp_type: BreakpointType = BreakpointType.SOFTWARE,
+        oneshot: bool = False,
+        handler: Optional[Callable] = None,
+    ) -> int:
         """Set a breakpoint. Returns the breakpoint ID."""
-        return self._run_on_engine(
-            self._set_breakpoint_impl, address, bp_type, oneshot, handler)
+        return self._run_on_engine(self._set_breakpoint_impl, address, bp_type, oneshot, handler)
 
-    def _set_breakpoint_impl(self, address: int, bp_type: BreakpointType,
-                              oneshot: bool,
-                              handler: Optional[Callable]) -> int:
+    def _set_breakpoint_impl(
+        self, address: int, bp_type: BreakpointType, oneshot: bool, handler: Optional[Callable]
+    ) -> int:
         self._require_attached()
         if bp_type == BreakpointType.HARDWARE:
             # Hardware *execute* breakpoint: a DATA breakpoint with
@@ -985,8 +993,7 @@ class DebugEngine:
         # (vs the target's anti-debug flood) on a WOW64 target.
         self._bp_id_to_addr[bp_id] = int(address)
         self._our_bp_addrs.add(int(address))
-        logger.info(f"Breakpoint #{bp_id} set at 0x{address:08X} "
-                    f"(type={bp_type.value}, oneshot={oneshot})")
+        logger.info(f"Breakpoint #{bp_id} set at 0x{address:08X} " f"(type={bp_type.value}, oneshot={oneshot})")
         return bp_id
 
     def _live_bp_addrs(self) -> set:
@@ -1031,9 +1038,7 @@ class DebugEngine:
             logger.error(f"Error removing breakpoint #{bp_id}: {e}")
             raise
 
-    def set_data_breakpoint(self, address: int, size: int,
-                            access: int,
-                            handler: Optional[Callable] = None) -> int:
+    def set_data_breakpoint(self, address: int, size: int, access: int, handler: Optional[Callable] = None) -> int:
         """Set a data (hardware) breakpoint for memory access watching.
 
         Args:
@@ -1045,11 +1050,9 @@ class DebugEngine:
         Returns:
             Breakpoint ID.
         """
-        return self._run_on_engine(
-            self._set_data_breakpoint_impl, address, size, access, handler)
+        return self._run_on_engine(self._set_data_breakpoint_impl, address, size, access, handler)
 
-    def _set_data_breakpoint_impl(self, address: int, size: int, access: int,
-                                   handler: Optional[Callable]) -> int:
+    def _set_data_breakpoint_impl(self, address: int, size: int, access: int, handler: Optional[Callable]) -> int:
         self._require_attached()
         bp_id = self._base.breakpoints.set(
             expr=address,
@@ -1058,8 +1061,7 @@ class DebugEngine:
             access=access,
             handler=handler,
         )
-        logger.info(f"Data breakpoint #{bp_id} at 0x{address:08X} "
-                    f"(size={size}, access=0x{access:X})")
+        logger.info(f"Data breakpoint #{bp_id} at 0x{address:08X} " f"(size={size}, access=0x{access:X})")
         return bp_id
 
     def list_breakpoints(self) -> List[dict]:
@@ -1075,13 +1077,15 @@ class DebugEngine:
                 offset = bp_obj.GetOffset()
                 flags = bp_obj.GetFlags()
                 bp_type = bp_obj.GetType()
-                result.append({
-                    "id": bp_id,
-                    "address": f"0x{offset:08X}",
-                    "enabled": bool(flags & DbgEng.DEBUG_BREAKPOINT_ENABLED),
-                    "oneshot": bool(flags & DbgEng.DEBUG_BREAKPOINT_ONE_SHOT),
-                    "type": "data" if bp_type[0] == DbgEng.DEBUG_BREAKPOINT_DATA else "code",
-                })
+                result.append(
+                    {
+                        "id": bp_id,
+                        "address": f"0x{offset:08X}",
+                        "enabled": bool(flags & DbgEng.DEBUG_BREAKPOINT_ENABLED),
+                        "oneshot": bool(flags & DbgEng.DEBUG_BREAKPOINT_ONE_SHOT),
+                        "type": "data" if bp_type[0] == DbgEng.DEBUG_BREAKPOINT_DATA else "code",
+                    }
+                )
             except Exception as e:
                 result.append({"id": bp_id, "error": str(e)})
         return result
@@ -1116,11 +1120,40 @@ class DebugEngine:
     def resolve_symbol(self, address: int) -> Optional[str]:
         """Try to resolve an address to a symbol name."""
         try:
-            return self._run_on_engine(
-                lambda: self._base.get_name_by_offset(address))
+            return self._run_on_engine(lambda: self._base.get_name_by_offset(address))
         except Exception:
             return None
 
+    def find_processes_by_name(self, name: str) -> List[dict]:
+        """Find process candidates by executable name without attaching."""
+        return self._run_on_engine(self._find_processes_by_name_impl, name)
+
+    def _find_processes_by_name_impl(self, name: str) -> List[dict]:
+        matches = self._base.pids_by_name(name)
+        processes: list[dict] = []
+        seen: set[int] = set()
+        for match in matches:
+            pid = _normalize_pid_match(match)
+            if pid in seen:
+                continue
+            seen.add(pid)
+            path = ""
+            display_name = name
+            if isinstance(match, tuple):
+                if len(match) > 1 and match[1]:
+                    path = str(match[1])
+                    display_name = os.path.basename(path) or path
+                if len(match) > 2 and match[2]:
+                    display_name = str(match[2])
+            processes.append(
+                {
+                    "pid": pid,
+                    "name": display_name,
+                    "path": path,
+                }
+            )
+        return sorted(processes, key=lambda item: int(item["pid"]))
+
     def find_pids_by_name(self, name: str) -> List[int]:
-        """Find process IDs by executable name."""
-        return self._run_on_engine(lambda: self._base.pids_by_name(name))
+        """Find normalized process IDs by executable name."""
+        return [item["pid"] for item in self.find_processes_by_name(name)]

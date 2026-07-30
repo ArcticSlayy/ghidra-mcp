@@ -2,7 +2,7 @@
 
 ## Overview
 
-MCP server bridging Ghidra reverse engineering with AI tools. 272 MCP tools for binary analysis.
+MCP server bridging Ghidra reverse engineering with AI tools. 276 endpoint-backed MCP tools for binary analysis.
 
 - **Package**: `com.xebyte` | **Version**: 6.0.0 | **Java**: 21 LTS | **Ghidra**: 12.1.2
 
@@ -31,9 +31,10 @@ AI Tools <-> MCP Bridge (python/bridge_mcp_ghidra/) <-> Ghidra Plugin (GhidraMCP
 ```
 
 - **Plugin**: `src/main/java/com/xebyte/GhidraMCPPlugin.java` -- HTTP server, delegates to services
-- **Bridge**: `python/bridge_mcp_ghidra/` (package, split into focused modules: `config`, `state`, `server`, `validation`, `transport`, `discovery`, `schema`, `dispatch`, `registry`, `static_tools`, `debugger`, `cli`) -- dynamic tool registration from `/mcp/schema` + static tools (7 instance/tool-group/import: `list_instances`, `connect_instance`, `list_tool_groups`, `load_tool_group`, `unload_tool_group`, `check_tools`, `import_file`; + 22 debugger proxy via `GHIDRA_DEBUGGER_URL`). Ships as the `ghidra-mcp-bridge` wheel; `bridge-mcp-ghidra` console script. Cross-module functions are called module-qualified (e.g. `transport.do_request`, `dispatch.dispatch_get`) and mutable runtime state lives in `state.py`, so each function has one canonical mock-patch target.
+- **Bridge**: `python/bridge_mcp_ghidra/` (package, split into focused modules: `config`, `state`, `server`, `validation`, `transport`, `discovery`, `schema`, `dispatch`, `registry`, `static_tools`, `debugger`, `cli`) -- dynamic tool registration from `/mcp/schema` + static instance/tool-group/import tools. The 31 optional standalone WinDbg diagnostic tools use the separate `windbg_*` namespace and register only after explicit `GHIDRA_DEBUGGER_TOOLS=1` plus a compatible authenticated loopback health probe. Ships as the `ghidra-mcp-bridge` wheel; `bridge-mcp-ghidra` console script. Cross-module functions are called module-qualified (e.g. `transport.do_request`, `dispatch.dispatch_get`) and mutable runtime state lives in `state.py`, so each function has one canonical mock-patch target.
 - **Service Layer**: `src/main/java/com/xebyte/core/` -- 14 service classes (~20K lines), `@McpTool`/`@Param` annotated. v5.4.0 adds `EmulationService` (P-code emulation), `DebuggerService` (TraceRmi wrapping — GUI-only)
-- **Debugger (Python)**: `debugger/` -- standalone HTTP server on port 8099 (engine, protocol, tracing, address_map, d2/ conventions). Bridge proxies via `GHIDRA_DEBUGGER_URL` env var.
+- **Debugger (native)**: `DebuggerService` exposes the primary `debugger_*` family through Ghidra TraceRMI, producing real traces, snapshots, Dynamic Listing state, mappings, and logical breakpoints.
+- **Debugger (Python fallback)**: `debugger/` -- optional authenticated, loopback-only HTTP server on port 8099 (engine, protocol, tracing, address_map, d2/ conventions). The bridge exposes it as `windbg_*`; never dual-attach it with native TraceRMI.
 - **Headless**: `src/main/java/com/xebyte/headless/` -- standalone server without GUI. Includes `HeadlessManagementService` for program/project lifecycle.
 - **fun-doc**: `fun-doc/` -- AI-driven function documentation workflow (separate from MCP tools). `fun_doc.py` (~14,000 lines) manages a priority queue of functions, routes LLM scoring, and persists per-function workflow state, run history, and inventories to a SQL store via `fun-doc/storage/` (SQLAlchemy Core abstraction; SQLite default at `fun-doc/state.db`, Postgres opt-in via `FUN_DOC_DB_URL` or `priority_queue.json -> config.storage`). The `fun_doc` Postgres schema is sibling to `re_kb` in the same `bsim` instance — see [RE-Universe](https://github.com/bethington/re-universe) for the published API. Migration tooling lives in `fun-doc/scripts/migrate_state_to_sql.py` + `verify_migration.py` (zero-diff gate); see `~/.claude/plans/fun-doc-postgres-storage-migration.md` for the design. `web.py` is the web dashboard. Sibling modules: `inventory_scorer.py` (idle-time daemon filling missing completeness scores; persists to `fun_doc.inventory`) and `provider_pause.py` (per-(provider, model) quota-wall + terminal-failure detector backed by `fun-doc/provider_pauses.json`; readers re-read that file on change, since the pause is installed by the provider subprocess but consulted by the dashboard's worker loop). Workers freeze a config snapshot at start so live edits don't affect running workers. Legacy `state.json` is read only as a fallback when the SQL backend can't be loaded. Not exposed as MCP tools — internal curation subsystem. See `tests/performance/test_state_atomicity.py` (legacy fallback) and `test_storage_*.py` (SQL backend) for regression coverage.
 - **Annotation Scanner**: `AnnotationScanner.java` discovers `@McpTool` methods, generates `/mcp/schema`
@@ -46,7 +47,7 @@ Services use constructor injection: `ProgramProvider` + `ThreadingStrategy`.
 
 Do not try to keep the full tool list in this file.
 
-- **Authoritative repo snapshot**: `tests/endpoints.json` (272 endpoints, categories, descriptions)
+- **Authoritative repo snapshot**: `tests/endpoints.json` (276 endpoints, categories, descriptions)
 - **Authoritative runtime schema**: `/mcp/schema` from the running server
 - **Usage patterns / operator guide**: `docs/prompts/TOOL_USAGE_GUIDE.md`
 
@@ -113,11 +114,14 @@ uv run bridge-mcp-ghidra --transport streamable-http      # HTTP (web clients, M
 uv run bridge-mcp-ghidra --transport sse                  # SSE (deprecated compat only)
 uv run python -m bridge_mcp_ghidra             # equivalent module form
 uv sync --group debugger                       # optional debugger deps
-uv run python -m debugger                      # standalone debugger server on :8099
+GHIDRA_DEBUGGER_AUTH_TOKEN=<strong-secret> uv run python -m debugger
+                                                # standalone debugger server on :8099
 ```
 
 The bridge is a package under `python/bridge_mcp_ghidra/` and ships as a wheel
 (`ghidra_mcp_bridge`); installs expose the `bridge-mcp-ghidra` console script.
+The optional standalone debugger refuses to start without a nonblank
+`GHIDRA_DEBUGGER_AUTH_TOKEN`; its bridge process must receive the same value.
 
 Ghidra HTTP endpoint: `http://127.0.0.1:8089`
 

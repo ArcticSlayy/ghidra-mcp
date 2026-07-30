@@ -12,45 +12,111 @@ from urllib.parse import urlencode, urlparse
 
 from . import config
 from . import dispatch
+from . import isolation
 from . import state
-from .config import DEBUGGER_URL, DEBUGGER_TOOL_NAMES, logger
+from .config import (
+    DEBUGGER_AUTH_TOKEN,
+    DEBUGGER_PROTOCOL_MAJOR,
+    DEBUGGER_URL,
+    DEBUGGER_TOOL_NAMES,
+    logger,
+)
 from .server import mcp
+from .tool_annotations import static_tool_annotations
 from .validation import validate_server_url
-
-# Hosts for which a debugger server is local to this machine. On a non-Windows
-# host a local debugger server can never run (dbgeng/WinDbg is Windows-only), so
-# debugger proxy tools pointing at one of these are not registered.
-_LOCAL_DEBUGGER_HOSTS = {"", "127.0.0.1", "localhost", "::1", "0.0.0.0"}
 
 
 def _debugger_enabled(
     url: str = DEBUGGER_URL,
     platform: str = sys.platform,
     override: str | None = None,
+    auth_token: str | None = None,
+    probe=None,
 ) -> bool:
     """Whether to register the WinDbg debugger proxy tools on this host.
 
     The standalone debugger server (debugger/server.py) wraps dbgeng/WinDbg via
-    pybag and only runs on Windows. Registering ~22 proxy tools that can never
-    work just clutters the tool list, so registration is gated:
+    pybag and does not populate Ghidra's native trace database. It is therefore
+    an expert fallback, not the default debugger authority. Registration
+    requires:
 
-      - GHIDRA_DEBUGGER_TOOLS=1/0 (or true/false/yes/no/on/off) forces on/off.
-      - On Windows the server can run locally -> enabled.
-      - On non-Windows a *local* DEBUGGER_URL can never be served -> disabled;
-        a *remote* host (a Windows box running the server) -> enabled.
+      - GHIDRA_DEBUGGER_TOOLS=1 (or true/yes/on) explicit opt-in.
+      - Windows, a loopback-only URL, and a successful compatible authenticated
+        status probe.
 
     The tool *functions* are always defined regardless; only their MCP
-    registration is gated. Call-time failures (server down) are handled
-    separately by _debugger_request().
+    registration is gated. Ghidra TraceRMI keeps the clean ``debugger_*`` tool
+    names; this fallback is exposed as ``windbg_*``.
     """
+    if isolation.strict_url_enabled():
+        # Qualification mode has one network authority: the exact native
+        # Ghidra URL. The legacy standalone WinDbg HTTP proxy must neither
+        # probe nor register, even if another environment variable enables it.
+        return False
     if override is None:
         override = os.getenv("GHIDRA_DEBUGGER_TOOLS")
-    if override is not None and override.strip():
-        return override.strip().lower() in {"1", "true", "yes", "on"}
-    if platform.startswith("win"):
-        return True
-    host = (urlparse(url).hostname or "").lower()
-    return host not in _LOCAL_DEBUGGER_HOSTS
+    if override is None or not override.strip():
+        return False
+    if override.strip().lower() not in {"1", "true", "yes", "on"}:
+        return False
+    if not platform.startswith("win"):
+        return False
+    if not validate_server_url(url):
+        return False
+    if auth_token is None:
+        auth_token = (os.getenv("GHIDRA_DEBUGGER_AUTH_TOKEN") or "").strip()
+    if not auth_token:
+        return False
+    backend_probe = probe or _debugger_backend_reachable
+    return bool(backend_probe(url, auth_token))
+
+
+def _debugger_backend_reachable(
+    url: str = DEBUGGER_URL,
+    auth_token: str = DEBUGGER_AUTH_TOKEN,
+    timeout: float = 0.75,
+) -> bool:
+    """Return true only for a live, compatible local debugger service."""
+
+    if isolation.strict_url_enabled():
+        return False
+    if not validate_server_url(url) or not auth_token:
+        return False
+    parsed = urlparse(url)
+    conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=timeout)
+    headers = {"Authorization": f"Bearer {auth_token}"} if auth_token else {}
+    try:
+        conn.request("GET", "/health")
+        health_response = conn.getresponse()
+        health_data = health_response.read()
+        if health_response.status != 200:
+            return False
+        health = json.loads(health_data.decode("utf-8"))
+        if not isinstance(health, dict):
+            return False
+        if health.get("service") != "ghidra-mcp-debugger":
+            return False
+        if health.get("auth_required") is not True:
+            return False
+        version = str(health.get("protocol_version", ""))
+        try:
+            protocol_major = int(version.split(".", 1)[0])
+        except (TypeError, ValueError):
+            return False
+        if protocol_major != DEBUGGER_PROTOCOL_MAJOR:
+            return False
+
+        conn.request("GET", "/debugger/status", headers=headers)
+        response = conn.getresponse()
+        data = response.read()
+        if response.status != 200:
+            return False
+        payload = json.loads(data.decode("utf-8"))
+        return isinstance(payload, dict) and isinstance(payload.get("state"), str)
+    except (OSError, ValueError, json.JSONDecodeError):
+        return False
+    finally:
+        conn.close()
 
 
 _DEBUGGER_ACTIVE = _debugger_enabled()
@@ -59,14 +125,26 @@ if _DEBUGGER_ACTIVE:
 
 
 def _debugger_tool(*dargs, **dkwargs):
-    """Decorator: register a debugger proxy tool only when the backend is usable.
+    """Register an explicitly enabled fallback under the ``windbg_*`` prefix.
 
     When the debugger is inactive on this host the decorated function is left
     untouched (still importable / directly callable / unit-testable) but is not
     exposed as an MCP tool, keeping the tool list uncluttered on non-Windows.
     """
     if _DEBUGGER_ACTIVE:
-        return mcp.tool(*dargs, **dkwargs)
+
+        def _register(fn):
+            options = dict(dkwargs)
+            if not fn.__name__.startswith("debugger_"):
+                raise ValueError("Standalone debugger tool functions must use debugger_* names")
+            public_name = "windbg_" + fn.__name__[len("debugger_") :]
+            if public_name not in DEBUGGER_TOOL_NAMES:
+                raise ValueError(f"Standalone debugger tool {public_name!r} is not cataloged")
+            options.setdefault("name", public_name)
+            options.setdefault("annotations", static_tool_annotations(public_name))
+            return mcp.tool(*dargs, **options)(fn)
+
+        return _register
 
     def _skip(fn):
         return fn
@@ -82,15 +160,26 @@ def _debugger_request(
     timeout: int = 30,
 ) -> str:
     """Send a request to the debugger server. Returns JSON string."""
+    if isolation.strict_url_enabled():
+        return json.dumps(
+            {
+                "error": (
+                    "Standalone WinDbg proxy traffic is disabled in "
+                    "strict single-URL Ghidra qualification mode"
+                )
+            }
+        )
     # The debugger server exposes powerful primitives (attach, read/write
     # memory, breakpoints). Refuse to proxy to a non-loopback URL even though
     # GHIDRA_DEBUGGER_URL is operator-set — mirrors the Ghidra TCP URL policy
     # and stops a stray/hostile env value from redirecting debugger traffic.
     if not validate_server_url(DEBUGGER_URL):
-        return json.dumps({
-            "error": f"Refusing to use non-loopback debugger URL: {DEBUGGER_URL}. "
-            "GHIDRA_DEBUGGER_URL must be http://<127.0.0.1|localhost|::1>:<port>."
-        })
+        return json.dumps(
+            {
+                "error": f"Refusing to use non-loopback debugger URL: {DEBUGGER_URL}. "
+                "GHIDRA_DEBUGGER_URL must be http://<127.0.0.1|localhost|::1>:<port>."
+            }
+        )
     parsed = urlparse(DEBUGGER_URL)
     conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=timeout)
     try:
@@ -98,9 +187,9 @@ def _debugger_request(
         if query:
             url += "?" + urlencode(query)
         headers = {"Content-Type": "application/json"} if body else {}
-        conn.request(
-            method, url, body=json.dumps(body) if body else None, headers=headers
-        )
+        if DEBUGGER_AUTH_TOKEN:
+            headers["Authorization"] = f"Bearer {DEBUGGER_AUTH_TOKEN}"
+        conn.request(method, url, body=json.dumps(body) if body else None, headers=headers)
         resp = conn.getresponse()
         data = resp.read().decode("utf-8")
         if resp.status >= 400:
@@ -114,7 +203,9 @@ def _debugger_request(
         return json.dumps(
             {
                 "error": f"Debugger server not running at {DEBUGGER_URL}. "
-                "Start it with: uv run python -m debugger (or: python -m debugger)"
+                "Set a strong GHIDRA_DEBUGGER_AUTH_TOKEN in both the debugger "
+                "server and MCP bridge environments, then start it with: "
+                "uv run python -m debugger (or: python -m debugger)"
             }
         )
     except Exception as e:
@@ -143,11 +234,7 @@ def debugger_attach(target: str) -> str:
             programs_text = dispatch.dispatch_get("/list_open_programs")
             if programs_text:
                 programs_data = json.loads(programs_text)
-                programs = (
-                    programs_data
-                    if isinstance(programs_data, list)
-                    else programs_data.get("programs", [])
-                )
+                programs = programs_data if isinstance(programs_data, list) else programs_data.get("programs", [])
                 # image_base is already present on each /list_open_programs
                 # entry (ProgramScriptService.listOpenPrograms emits it) —
                 # use it directly. The previous /get_metadata round-trip
@@ -168,12 +255,9 @@ def debugger_attach(target: str) -> str:
                     if prog_path and image_base:
                         ghidra_bases[prog_path] = image_base
                 if ghidra_bases:
-                    _debugger_request(
-                        "POST", "/debugger/sync_modules", {"ghidra_bases": ghidra_bases}
-                    )
+                    _debugger_request("POST", "/debugger/sync_modules", {"ghidra_bases": ghidra_bases})
                     logger.info(
-                        "debugger_attach: auto-synced %d Ghidra image base(s) "
-                        "to the debugger address map",
+                        "debugger_attach: auto-synced %d Ghidra image base(s) " "to the debugger address map",
                         len(ghidra_bases),
                     )
                 else:
@@ -196,9 +280,82 @@ def debugger_detach() -> str:
 
 
 @_debugger_tool()
+def debugger_capabilities() -> str:
+    """Describe the debugger protocol, backend, architecture, and features."""
+    return _debugger_request("GET", "/debugger/capabilities")
+
+
+@_debugger_tool()
+def debugger_find_processes(name: str) -> str:
+    """Find attach candidates by executable name without attaching.
+
+    Name-based attach rejects ambiguity. Use the returned explicit PID for a
+    deterministic attach when more than one process matches.
+
+    Args:
+        name: Executable name, for example ``ping.exe``.
+    """
+    return _debugger_request("GET", "/debugger/processes", query={"name": name})
+
+
+@_debugger_tool()
 def debugger_status() -> str:
     """Get debugger connection status, loaded modules, active traces/watches."""
     return _debugger_request("GET", "/debugger/status")
+
+
+@_debugger_tool()
+def debugger_address_map() -> str:
+    """List current Ghidra-static to runtime module mappings."""
+    return _debugger_request("GET", "/debugger/address_map")
+
+
+@_debugger_tool()
+def debugger_static_to_runtime(ghidra_address: str, module: str = "") -> str:
+    """Translate a Ghidra static address to its current runtime address.
+
+    Args:
+        ghidra_address: Static address from the open Ghidra program.
+        module: Optional module name for disambiguation.
+    """
+    return _debugger_request(
+        "GET",
+        "/debugger/to_runtime",
+        query={"address": ghidra_address, "module": module},
+    )
+
+
+@_debugger_tool()
+def debugger_runtime_to_static(runtime_address: str) -> str:
+    """Translate a live runtime address back to module + Ghidra address."""
+    return _debugger_request(
+        "GET",
+        "/debugger/to_ghidra",
+        query={"address": runtime_address},
+    )
+
+
+@_debugger_tool()
+def debugger_capture_stop(
+    memory_bytes: int = 64,
+    stack_depth: int = 8,
+    last_hits: int = 10,
+) -> str:
+    """Capture compact evidence for the current stopped debugger state.
+
+    The bounded snapshot includes status, registers, memory at the program
+    counter, stack frames, breakpoints, and recent trace/watch hits. It is
+    explicitly non-atomic because each debugger primitive is sampled in order.
+    """
+    return _debugger_request(
+        "GET",
+        "/debugger/capture_stop",
+        query={
+            "memory_bytes": str(memory_bytes),
+            "stack_depth": str(stack_depth),
+            "last_hits": str(last_hits),
+        },
+    )
 
 
 @_debugger_tool()
@@ -222,31 +379,33 @@ def debugger_resolve_ordinal(dll: str, ordinal: int) -> str:
         dll: DLL name (e.g. "D2Common.dll").
         ordinal: Ordinal number (e.g. 10624).
     """
-    return _debugger_request(
-        "GET", "/debugger/ordinal", query={"dll": dll, "ordinal": str(ordinal)}
-    )
+    return _debugger_request("GET", "/debugger/ordinal", query={"dll": dll, "ordinal": str(ordinal)})
 
 
 @_debugger_tool()
 def debugger_set_breakpoint(
-    ghidra_address: str,
+    ghidra_address: str = "",
     module: str = "",
     bp_type: str = "software",
     oneshot: bool = False,
+    runtime_address: str = "",
 ) -> str:
     """Set a breakpoint at a Ghidra address. Auto-translates to runtime address.
 
     Args:
-        ghidra_address: Address in Ghidra (e.g. "0x6FD9F450").
+        ghidra_address: Address in Ghidra (e.g. "0x6FD9F450"). Optional when
+            runtime_address is supplied.
         module: DLL name for disambiguation (e.g. "D2Common.dll").
         bp_type: "software" (INT3) or "hardware" (debug register).
         oneshot: If true, breakpoint is removed after first hit.
+        runtime_address: Direct live address for an unmapped sacrificial target.
     """
     return _debugger_request(
         "POST",
         "/debugger/breakpoint",
         {
             "ghidra_address": ghidra_address,
+            "runtime_address": runtime_address,
             "module": module,
             "type": bp_type,
             "oneshot": oneshot,
@@ -271,13 +430,49 @@ def debugger_list_breakpoints() -> str:
 
 
 @_debugger_tool()
-def debugger_continue() -> str:
-    """Resume execution of the debugged process.
+def debugger_continue(timeout_ms: int = 4000) -> str:
+    """Resume execution and regain control at an event or bounded timeout.
 
-    Returns immediately. The process runs until a breakpoint is hit,
-    an exception occurs, or debugger_interrupt() is called.
+    This uses dbgeng's event pump. The older nonblocking route only changed
+    execution status and could leave the target unable to advance.
     """
-    return _debugger_request("POST", "/debugger/go")
+    return _debugger_request(
+        "POST",
+        "/debugger/go_wait",
+        {"timeout_ms": timeout_ms},
+        timeout=max(30, int(timeout_ms / 1000) + 10),
+    )
+
+
+@_debugger_tool()
+def debugger_run_until_stop(timeout_ms: int = 4000) -> str:
+    """Run until a breakpoint/event or a bounded timeout interrupts execution.
+
+    Args:
+        timeout_ms: 50 to 120000 milliseconds.
+    """
+    return _debugger_request(
+        "POST",
+        "/debugger/go_wait",
+        {"timeout_ms": timeout_ms},
+        timeout=max(30, int(timeout_ms / 1000) + 10),
+    )
+
+
+@_debugger_tool()
+def debugger_interrupt() -> str:
+    """Interrupt a running target and return it to the stopped state."""
+    return _debugger_request("POST", "/debugger/interrupt")
+
+
+@_debugger_tool()
+def debugger_set_exception_passthrough(enabled: bool = True) -> str:
+    """Control first-chance exception pass-through for anti-debug workflows."""
+    return _debugger_request(
+        "POST",
+        "/debugger/pass_exceptions",
+        {"enabled": enabled},
+    )
 
 
 @_debugger_tool()
@@ -310,9 +505,7 @@ def debugger_registers() -> str:
 
 
 @_debugger_tool()
-def debugger_read_memory(
-    address: str, size: int = 64, address_type: str = "runtime", module: str = ""
-) -> str:
+def debugger_read_memory(address: str, size: int = 64, address_type: str = "runtime", module: str = "") -> str:
     """Read memory from the debugged process.
 
     Returns hex dump and 32-bit DWORD interpretation of the memory region.
@@ -346,9 +539,7 @@ def debugger_stack_trace(depth: int = 20) -> str:
 
 
 @_debugger_tool()
-def debugger_read_args(
-    convention: str = "__stdcall", count: int = 4, arg_names: str = ""
-) -> str:
+def debugger_read_args(convention: str = "__stdcall", count: int = 4, arg_names: str = "") -> str:
     """Read function arguments at the current breakpoint based on calling convention.
 
     Reads arguments from registers and stack according to the calling convention.
@@ -438,9 +629,7 @@ def debugger_trace_list() -> str:
 
 
 @_debugger_tool()
-def debugger_watch_memory(
-    ghidra_address: str, size: int = 4, access: str = "write", module: str = ""
-) -> str:
+def debugger_watch_memory(ghidra_address: str, size: int = 4, access: str = "write", module: str = "") -> str:
     """Set a hardware watchpoint on a memory range to monitor read/write access.
 
     Limited to 4 simultaneous watchpoints (x86 debug register limit).

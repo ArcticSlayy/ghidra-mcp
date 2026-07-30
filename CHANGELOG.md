@@ -4,6 +4,101 @@ Complete version history for the Ghidra MCP Server project.
 
 ---
 
+## Unreleased
+
+### Native Ghidra debugger
+
+- Added bounded native TraceRMI/dbgeng process discovery plus strict numeric-PID
+  attach. Exact executable-path and ISO process-start identity checks are
+  required to protect against stale or reused PIDs, and attach succeeds only
+  after Ghidra publishes a live trace, TraceRMI connection, and target.
+- Added target-preserving native detach. It invokes only Ghidra's `DETACH`
+  action, never terminates the process, and refuses to act on a debugger
+  session it did not create. A completed detach receipt also proves the exact
+  target remains alive, closes only the recorded TraceRMI launcher, releases
+  the exact Program lease, and reports an inactive MCP session/connection;
+  outcome-unknown detach attempts are retained and never replayed.
+- Gave native TraceRMI attach and detach endpoint-specific bridge timeout
+  budgets so OpenCode receives conclusive identity and target-preservation
+  results while Ghidra completes its bounded action and cleanup windows:
+  attach accepts up to 120 seconds of work plus a 30-second cleanup reserve
+  (150 seconds endpoint maximum; 165 seconds at the bridge), while detach has
+  a 120-second endpoint maximum (135 seconds at the bridge).
+- Raised the project-local OpenCode qualification MCP tool-call timeout to 180
+  seconds so the client outlives the native attach ceiling and detach cleanup.
+- Added native capability reporting and extended debugger status with the
+  `ghidra-tracermi-dbgeng` backend, PID/start identity, trace, and snapshot
+  context.
+- Hardened MCP-owned software-breakpoint cleanup for Ghidra 12.1.2
+  reconciliation. Ghidra may replace a breakpoint bookmark database ID while
+  enabling or disabling it; a successor is accepted only when its exact
+  address, type, category, ownership token, original trace ObjectKey/path/range
+  and kinds, and exclusive logical linkage all match. A dispatch-once action
+  journal observes outcome-unknown deletion instead of replaying it, and
+  cleanup succeeds only after three settled absence passes across the bookmark,
+  physical trace row, logical breakpoint, and original ledger rows. Successful
+  removal reports `bookmark_replaced_by_ghidra`, original/removed bookmark IDs,
+  and removed trace-breakpoint paths; ambiguous cleanup remains ledgered and
+  blocks detach.
+- Made Ghidra TraceRMI the unambiguous primary backend. The optional pybag
+  diagnostic tools now use the `windbg_*` namespace, require explicit
+  `GHIDRA_DEBUGGER_TOOLS=1`, and cannot shadow native `debugger_*` tools.
+
+### Security and client safety
+
+- Added conservative MCP `ToolAnnotations` to static, debugger and
+  schema-derived tools. Four historical state-changing GET routes and six
+  read-only POST analysis routes are classified explicitly; partial
+  server-supplied annotations fail back to the conservative bridge policy.
+  These are client UX hints, not an authorization substitute.
+- Added catalog-drift tests so a newly named state-changing GET route cannot
+  silently inherit read-only metadata.
+- Hardened the optional standalone WinDbg server and bridge with loopback-only
+  URLs, mandatory nonblank bearer authentication, compatible health/version
+  checks, and bounded process/debugger responses.
+- Made rejected standalone-debugger POST requests return a stable `401` on
+  Windows by draining only a small, time-bounded unauthenticated request body
+  before closing the connection. Authentication still precedes JSON parsing
+  and route dispatch; malformed, oversized, incomplete, or slow bodies fail
+  closed instead of creating an unbounded read.
+- Required an explicit program selector for the direct GUI
+  `batch_apply_documentation` and `batch_set_variable_types` tools and
+  propagated it through every mutation, navigation, and scoring sink. Exact
+  matching is limited to programs already open in a CodeBrowser; ambiguous
+  names fail closed, and the selected `Program` identity remains pinned for
+  the whole batch so downstream services cannot fuzzy-match or auto-open a
+  different target.
+- Stopped advertising synthetic `dry_run` on those two direct GUI batch
+  routes because they bypass the annotation transaction wrapper. Manual or
+  stale-client dry-run requests now fail closed before any mutation. Only an
+  absent or explicitly false flag may proceed; true and malformed present
+  values are refused.
+- Hid `tool_goto_address` and `tool_launch_codebrowser` from bridge catalogs
+  whenever strict program-selector routing is enabled. Their published GUI
+  schemas do not carry an exact program identity, so admitting them could fall
+  back to mutable CodeBrowser state. Ordinary non-strict OpenCode sessions keep
+  both convenience tools.
+
+### Testing
+
+- Normalized CRLF source text in two grep-style Java hardening tests, removing
+  Windows-only false failures without weakening their assertions.
+- Added offline wiring coverage for native PID attach/detach and a
+  source-built, deterministic AMD64 live-debugger fixture with a known global,
+  marker/helper/caller functions, worker thread, and runtime-loaded test DLL.
+- Regenerated the endpoint catalog and README reference for 276 endpoint-backed
+  MCP tools, including 22 bounded native Ghidra debugger endpoints.
+
+### Documentation
+
+- Added the native debugger operating and qualification contract, including
+  static proof, mapping round trips, breakpoints/run control, OpenCode evidence,
+  cleanup, and explicit deferred-risk boundaries. Run-control responses are
+  documented as dispatch receipts that require independent status/snapshot
+  observation, not as completed stops or steps.
+- Corrected stale debugger naming, tool counts, platform gating, and unsafe
+  non-loopback standalone-server guidance.
+
 ## v6.0.0 - 2026-07-25 (major: security hardening with a breaking default, program storage tools, provider resilience)
 
 > **⚠️ Breaking change.** The HTTP servers now reject cross-origin browser

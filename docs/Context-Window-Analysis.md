@@ -1,8 +1,13 @@
 # Context Window Analysis
 
 **Generated**: June 27, 2026  
-**Version**: 5.14.1  
+**Version**: 5.14.1
 **Analysis tools**: [tools/context_analysis/](https://github.com/bethington/ghidra-mcp/tree/main/tools/context_analysis)
+
+> Historical snapshot: these counts describe v5.14.1, not the current
+> v6.0.0 catalog. Use `tests/endpoints.json` for the maintained endpoint
+> inventory (currently 276 endpoint-backed tools, including 22 debugger
+> endpoints), and rerun the analysis tool before quoting current token totals.
 
 ---
 

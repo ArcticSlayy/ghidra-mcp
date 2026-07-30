@@ -93,6 +93,11 @@ def _parse_schema(raw: dict) -> list[dict]:
                     "properties": properties,
                     "required": required,
                 },
+                # Future/newer Ghidra servers may supply native MCP risk
+                # annotations. Preserve them; the bridge uses them only when
+                # every core risk field is explicit, otherwise it falls back
+                # to its conservative local policy.
+                "annotations": tool.get("annotations"),
             }
         )
 

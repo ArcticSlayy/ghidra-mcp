@@ -5,18 +5,24 @@ Runs as a standalone process on port 8099 (configurable).
 The MCP bridge proxies debugger tool calls to this server.
 
 Usage:
+    Set GHIDRA_DEBUGGER_AUTH_TOKEN to a strong nonblank secret, then:
     python -m debugger.server                 # Default port 8099
     python -m debugger.server --port 8100     # Custom port
+
+The MCP bridge must receive the same GHIDRA_DEBUGGER_AUTH_TOKEN value.
 """
 
 from __future__ import annotations
 
 import argparse
+import hmac
 import json
 import logging
 import os
+import platform
 import signal
 import sys
+import time
 import traceback
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
@@ -24,18 +30,46 @@ from socketserver import ThreadingMixIn
 from typing import Any, Dict, Optional
 from urllib.parse import parse_qs, urlparse
 
-from .engine import DebugEngine
+try:
+    from .engine import DebugEngine
+except (ImportError, OSError, RuntimeError) as exc:
+    raise RuntimeError(
+        "WinDbg debugger runtime is unavailable. Install the optional Python "
+        "dependencies with `uv sync --group debugger` and install Microsoft's "
+        "WinDbg package (`winget install Microsoft.WinDbg`)."
+    ) from exc
 from .address_map import AddressMapper
 from .protocol import (
-    BreakpointType, DebuggerState, StatusResponse, WatchAccess,
+    BreakpointType,
+    DebuggerState,
+    StatusResponse,
+    WatchAccess,
 )
 from .d2.conventions import (
-    read_args, read_return_address, parse_convention_from_prototype,
-    classify_value, analyze_arg_observations,
+    read_args,
+    read_return_address,
+    parse_convention_from_prototype,
+    classify_value,
+    analyze_arg_observations,
 )
 from .tracing import TraceSession
 
 logger = logging.getLogger(__name__)
+
+DEBUGGER_PROTOCOL_VERSION = "1.0"
+DEBUGGER_BACKEND = "dbgeng-pybag"
+DEBUGGER_FEATURES = (
+    "address_translation",
+    "authenticated_loopback",
+    "bounded_run_until_stop",
+    "breakpoints",
+    "compact_stop_capture",
+    "memory_read",
+    "process_discovery",
+    "register_read",
+    "stack_trace",
+    "trace_and_watch_logs",
+)
 
 # Default exports directory relative to project root
 _PROJECT_ROOT = Path(__file__).parent.parent
@@ -68,6 +102,8 @@ class RequestHandler(BaseHTTPRequestHandler):
     """HTTP request handler for the debugger server."""
 
     server: DebuggerHTTPServer  # type hint for the server reference
+    _MAX_UNAUTHORIZED_BODY_DRAIN = 64 * 1024
+    _UNAUTHORIZED_BODY_DRAIN_TIMEOUT_SECONDS = 0.25
 
     def log_message(self, format, *args):
         logger.debug(format, *args)
@@ -77,10 +113,28 @@ class RequestHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/")
+        if path == "/health":
+            self._send_json(
+                {
+                    "status": "ok",
+                    "service": "ghidra-mcp-debugger",
+                    "auth_required": True,
+                    "protocol_version": DEBUGGER_PROTOCOL_VERSION,
+                    "backend": DEBUGGER_BACKEND,
+                    "architecture": platform.machine().lower(),
+                    "pointer_bits": 64 if sys.maxsize > 2**32 else 32,
+                    "features": list(DEBUGGER_FEATURES),
+                }
+            )
+            return
+        if not self._authorize():
+            return
         query = {k: v[0] for k, v in parse_qs(parsed.query).items()}
 
         routes = {
             "/debugger/status": self._handle_status,
+            "/debugger/capabilities": self._handle_capabilities,
+            "/debugger/processes": lambda: self._handle_processes(query),
             "/debugger/modules": self._handle_modules,
             "/debugger/registers": self._handle_registers,
             "/debugger/memory": lambda: self._handle_memory(query),
@@ -88,6 +142,9 @@ class RequestHandler(BaseHTTPRequestHandler):
             "/debugger/breakpoints": self._handle_list_breakpoints,
             "/debugger/ordinal": lambda: self._handle_resolve_ordinal(query),
             "/debugger/address_map": self._handle_address_map,
+            "/debugger/to_runtime": lambda: self._handle_to_runtime(query),
+            "/debugger/to_ghidra": lambda: self._handle_to_ghidra(query),
+            "/debugger/capture_stop": lambda: self._handle_capture_stop(query),
             "/debugger/trace/log": lambda: self._handle_trace_log(query),
             "/debugger/trace/list": self._handle_trace_list,
             "/debugger/watch/log": lambda: self._handle_watch_log(query),
@@ -103,6 +160,8 @@ class RequestHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/")
+        if not self._authorize():
+            return
         body = self._read_json_body()
 
         routes = {
@@ -134,6 +193,8 @@ class RequestHandler(BaseHTTPRequestHandler):
     def do_DELETE(self):
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/")
+        if not self._authorize():
+            return
 
         # DELETE /debugger/breakpoint/{id}
         if path.startswith("/debugger/breakpoint/"):
@@ -149,6 +210,9 @@ class RequestHandler(BaseHTTPRequestHandler):
     # -- Handler implementations -------------------------------------------
 
     def _handle_status(self):
+        self._send_json(self._status_payload())
+
+    def _status_payload(self) -> dict:
         ds = self._ds()
         engine = ds.engine
         module_count = 0
@@ -166,7 +230,41 @@ class RequestHandler(BaseHTTPRequestHandler):
             active_traces=ds.tracer.active_count() if ds.tracer else 0,
             active_watches=ds.tracer.watch_count() if ds.tracer else 0,
         )
-        self._send_json(status.to_dict())
+        payload = status.to_dict()
+        if engine.get_state() == DebuggerState.STOPPED:
+            try:
+                registers = engine.get_registers()
+                pc = self._register_value(registers, "RIP", "EIP", "PC")
+                sp = self._register_value(registers, "RSP", "ESP", "SP")
+                if pc is not None:
+                    payload["program_counter"] = self._address_context(pc)
+                if sp is not None:
+                    payload["stack_pointer"] = f"0x{sp:08X}"
+            except Exception as exc:
+                payload["context_error"] = str(exc)
+        return payload
+
+    def _handle_capabilities(self):
+        self._send_json(
+            {
+                "protocol_version": DEBUGGER_PROTOCOL_VERSION,
+                "backend": DEBUGGER_BACKEND,
+                "architecture": platform.machine().lower(),
+                "pointer_bits": 64 if sys.maxsize > 2**32 else 32,
+                "features": list(DEBUGGER_FEATURES),
+            }
+        )
+
+    def _handle_processes(self, query: dict):
+        name = query.get("name", "").strip()
+        if not name:
+            self._send_error(400, "Missing 'name' process query")
+            return
+        if len(name) > 260:
+            self._send_error(400, "Process name is too long")
+            return
+        matches = self._ds().engine.find_processes_by_name(name)
+        self._send_json({"query": name, "processes": matches, "count": len(matches)})
 
     def _handle_attach(self, body: dict):
         ds = self._ds()
@@ -250,10 +348,12 @@ class RequestHandler(BaseHTTPRequestHandler):
         {address | (address+address_type:'ghidra'+module), stack_args:[..],
          registers:{ecx:..,edx:..,eax:..}, ret_catch?, timeout_ms?}. Values may be
          ints or 0x-hex strings. App-agnostic: no target-specific assumptions."""
+
         def _num(v):
             if isinstance(v, str):
                 return int(v, 16) if v.lower().startswith("0x") else int(v)
             return int(v)
+
         ds = self._ds()
         addr = body.get("address")
         if addr is None:
@@ -268,8 +368,12 @@ class RequestHandler(BaseHTTPRequestHandler):
         registers = {k: _num(v) for k, v in (body.get("registers") or {}).items()}
         stack_args = [_num(a) for a in (body.get("stack_args") or [])]
         result = ds.engine.call_function(
-            address, stack_args=stack_args, registers=registers,
-            ret_catch=ret_catch, timeout_ms=int(body.get("timeout_ms", 8000)))
+            address,
+            stack_args=stack_args,
+            registers=registers,
+            ret_catch=ret_catch,
+            timeout_ms=int(body.get("timeout_ms", 8000)),
+        )
         self._send_json(result)
 
     def _handle_address_map(self):
@@ -277,14 +381,120 @@ class RequestHandler(BaseHTTPRequestHandler):
         modules = ds.mapper.get_all_modules()
         result = []
         for m in modules:
-            result.append({
-                "name": m.name,
-                "ghidra_base": f"0x{m.ghidra_base:08X}",
-                "runtime_base": f"0x{m.runtime_base:08X}",
-                "size": f"0x{m.size:X}",
-                "offset": f"0x{m.offset:+X}",
-            })
+            result.append(
+                {
+                    "name": m.name,
+                    "ghidra_base": f"0x{m.ghidra_base:08X}",
+                    "runtime_base": f"0x{m.runtime_base:08X}",
+                    "size": f"0x{m.size:X}",
+                    "offset": f"0x{m.offset:+X}",
+                }
+            )
         self._send_json({"mappings": result, "count": len(result)})
+
+    def _handle_to_runtime(self, query: dict):
+        address = self._parse_address(query.get("address", ""))
+        module = query.get("module", "").strip()
+        runtime_address = self._ds().mapper.to_runtime(address, module or None)
+        self._send_json(
+            {
+                "module": module or None,
+                "ghidra_address": f"0x{address:08X}",
+                "runtime_address": f"0x{runtime_address:08X}",
+            }
+        )
+
+    def _handle_to_ghidra(self, query: dict):
+        runtime_address = self._parse_address(query.get("address", ""))
+        module, ghidra_address = self._ds().mapper.to_ghidra(runtime_address)
+        self._send_json(
+            {
+                "module": module,
+                "runtime_address": f"0x{runtime_address:08X}",
+                "ghidra_address": f"0x{ghidra_address:08X}",
+            }
+        )
+
+    def _handle_capture_stop(self, query: dict):
+        ds = self._ds()
+        if ds.engine.get_state() != DebuggerState.STOPPED:
+            self._send_error(409, "Debugger must be stopped to capture evidence")
+            return
+
+        memory_bytes = self._bounded_int(
+            query.get("memory_bytes", "64"),
+            name="memory_bytes",
+            minimum=0,
+            maximum=256,
+        )
+        stack_depth = self._bounded_int(
+            query.get("stack_depth", "8"),
+            name="stack_depth",
+            minimum=0,
+            maximum=32,
+        )
+        last_hits = self._bounded_int(
+            query.get("last_hits", "10"),
+            name="last_hits",
+            minimum=0,
+            maximum=50,
+        )
+
+        result: dict[str, Any] = {
+            "atomic": False,
+            "captured_at": round(time.time(), 3),
+            "status": self._status_payload(),
+            "errors": [],
+        }
+        registers: dict[str, int] = {}
+        try:
+            registers = ds.engine.get_registers()
+            result["registers"] = {name: f"0x{value:08X}" for name, value in registers.items()}
+        except Exception as exc:
+            result["errors"].append(f"registers: {exc}")
+
+        pc = self._register_value(registers, "RIP", "EIP", "PC")
+        if pc is not None and memory_bytes:
+            try:
+                data = ds.engine.read_memory(pc, memory_bytes)
+                result["memory_at_pc"] = {
+                    **self._address_context(pc),
+                    "size": len(data),
+                    "hex": data.hex(),
+                }
+            except Exception as exc:
+                result["errors"].append(f"memory_at_pc: {exc}")
+
+        if stack_depth:
+            try:
+                frames = ds.engine.get_stack_trace(stack_depth)
+                for frame in frames:
+                    raw = frame.get("instruction_offset", "")
+                    if raw:
+                        address = int(raw, 16)
+                        frame["address_context"] = self._address_context(address)
+                result["frames"] = frames
+            except Exception as exc:
+                result["errors"].append(f"stack: {exc}")
+
+        try:
+            result["breakpoints"] = ds.engine.list_breakpoints()
+        except Exception as exc:
+            result["errors"].append(f"breakpoints: {exc}")
+
+        if ds.tracer is not None and last_hits:
+            try:
+                result["recent_trace_hits"] = [entry.to_dict() for entry in ds.tracer.get_log(-1, last_hits)]
+            except Exception as exc:
+                result["errors"].append(f"trace_log: {exc}")
+            try:
+                result["recent_watch_hits"] = [entry.to_dict() for entry in ds.tracer.get_watch_log(-1, last_hits)]
+            except Exception as exc:
+                result["errors"].append(f"watch_log: {exc}")
+
+        if not result["errors"]:
+            result.pop("errors")
+        self._send_json(result)
 
     def _handle_registers(self):
         ds = self._ds()
@@ -315,15 +525,17 @@ class RequestHandler(BaseHTTPRequestHandler):
         hex_str = data.hex()
         dwords = []
         for i in range(0, len(data) - 3, 4):
-            val = int.from_bytes(data[i:i+4], "little")
+            val = int.from_bytes(data[i : i + 4], "little")
             dwords.append(f"0x{val:08X}")
 
-        self._send_json({
-            "address": f"0x{address:08X}",
-            "size": len(data),
-            "hex": hex_str,
-            "dwords": dwords,
-        })
+        self._send_json(
+            {
+                "address": f"0x{address:08X}",
+                "size": len(data),
+                "hex": hex_str,
+                "dwords": dwords,
+            }
+        )
 
     def _handle_stack(self, query: dict):
         ds = self._ds()
@@ -360,11 +572,13 @@ class RequestHandler(BaseHTTPRequestHandler):
             entry["classification"] = classify_value(val)
             result_args.append(entry)
 
-        self._send_json({
-            "convention": convention,
-            "args": result_args,
-            "return_address": f"0x{read_return_address(regs, ds.engine.read_dword):08X}",
-        })
+        self._send_json(
+            {
+                "convention": convention,
+                "args": result_args,
+                "return_address": f"0x{read_return_address(regs, ds.engine.read_dword):08X}",
+            }
+        )
 
     def _handle_go(self):
         ds = self._ds()
@@ -373,8 +587,16 @@ class RequestHandler(BaseHTTPRequestHandler):
 
     def _handle_go_wait(self, body: dict):
         ds = self._ds()
-        timeout_ms = int(body.get("timeout_ms", 4000))
+        timeout_ms = self._bounded_int(
+            body.get("timeout_ms", 4000),
+            name="timeout_ms",
+            minimum=50,
+            maximum=120000,
+        )
         result = ds.engine.go_wait(timeout_ms)
+        pc_text = result.get("pc")
+        if pc_text:
+            result["program_counter"] = self._address_context(int(pc_text, 16))
         self._send_json(result)
 
     def _handle_pass_exceptions(self, body: dict):
@@ -424,14 +646,16 @@ class RequestHandler(BaseHTTPRequestHandler):
         bp_type = BreakpointType.HARDWARE if bp_type_str == "hardware" else BreakpointType.SOFTWARE
         bp_id = ds.engine.set_breakpoint(runtime_addr, bp_type, oneshot)
 
-        self._send_json({
-            "id": bp_id,
-            "runtime_address": f"0x{runtime_addr:08X}",
-            "ghidra_address": f"0x{ghidra_addr:08X}" if ghidra_addr else None,
-            "module": module,
-            "type": bp_type.value,
-            "oneshot": oneshot,
-        })
+        self._send_json(
+            {
+                "id": bp_id,
+                "runtime_address": f"0x{runtime_addr:08X}",
+                "ghidra_address": f"0x{ghidra_addr:08X}" if ghidra_addr else None,
+                "module": module,
+                "type": bp_type.value,
+                "oneshot": oneshot,
+            }
+        )
 
     def _handle_remove_breakpoint(self, bp_id: int):
         ds = self._ds()
@@ -521,10 +745,12 @@ class RequestHandler(BaseHTTPRequestHandler):
         trace_id = int(query.get("trace_id", -1))
         last_n = int(query.get("last_n", 50))
         entries = ds.tracer.get_log(trace_id, last_n)
-        self._send_json({
-            "entries": [e.to_dict() for e in entries],
-            "count": len(entries),
-        })
+        self._send_json(
+            {
+                "entries": [e.to_dict() for e in entries],
+                "count": len(entries),
+            }
+        )
 
     def _handle_trace_list(self):
         ds = self._ds()
@@ -532,10 +758,12 @@ class RequestHandler(BaseHTTPRequestHandler):
             self._send_json({"traces": [], "count": 0})
             return
         traces = ds.tracer.list_traces()
-        self._send_json({
-            "traces": [t.to_dict() for t in traces],
-            "count": len(traces),
-        })
+        self._send_json(
+            {
+                "traces": [t.to_dict() for t in traces],
+                "count": len(traces),
+            }
+        )
 
     # -- Watch endpoints ---------------------------------------------------
 
@@ -583,15 +811,115 @@ class RequestHandler(BaseHTTPRequestHandler):
         watch_id = int(query.get("watch_id", -1))
         last_n = int(query.get("last_n", 50))
         entries = ds.tracer.get_watch_log(watch_id, last_n)
-        self._send_json({
-            "entries": [e.to_dict() for e in entries],
-            "count": len(entries),
-        })
+        self._send_json(
+            {
+                "entries": [e.to_dict() for e in entries],
+                "count": len(entries),
+            }
+        )
 
     # -- Utilities ---------------------------------------------------------
 
     def _ds(self) -> DebuggerServer:
         return self.server.debugger_server
+
+    @staticmethod
+    def _parse_address(raw: Any) -> int:
+        text = str(raw).strip()
+        if not text:
+            raise ValueError("Missing 'address'")
+        return int(text, 16) if text.lower().startswith("0x") else int(text)
+
+    @staticmethod
+    def _bounded_int(
+        raw: Any,
+        *,
+        name: str,
+        minimum: int,
+        maximum: int,
+    ) -> int:
+        value = int(raw)
+        if not minimum <= value <= maximum:
+            raise ValueError(f"{name} must be between {minimum} and {maximum}")
+        return value
+
+    @staticmethod
+    def _register_value(registers: dict[str, int], *names: str) -> int | None:
+        for name in names:
+            if name in registers:
+                return int(registers[name])
+        return None
+
+    def _address_context(self, runtime_address: int) -> dict:
+        context: dict[str, Any] = {
+            "runtime_address": f"0x{runtime_address:08X}",
+            "mapped": False,
+        }
+        mapped = self._ds().mapper.try_to_ghidra(runtime_address)
+        if mapped:
+            context.update(
+                {
+                    "mapped": True,
+                    "module": mapped[0],
+                    "ghidra_address": f"0x{mapped[1]:08X}",
+                }
+            )
+        return context
+
+    def _authorize(self) -> bool:
+        expected = self.server.auth_token
+        if not expected:
+            logger.error("Debugger HTTP authentication invariant is unavailable")
+            self._send_error(503, "Debugger authentication is unavailable")
+            return False
+        supplied = self.headers.get("Authorization", "")
+        valid = hmac.compare_digest(supplied, f"Bearer {expected}")
+        if not valid:
+            self._discard_bounded_unauthorized_body()
+            self._send_error(401, "Unauthorized")
+        return valid
+
+    def _discard_bounded_unauthorized_body(self) -> None:
+        """Drain a small rejected body so Windows can deliver the 401 cleanly.
+
+        Closing a TCP socket with unread request bytes can make Windows send a
+        reset, causing the client to observe WinError 10053 instead of the
+        authentication response. Authentication still happens before JSON
+        parsing or route dispatch. Oversized, malformed, incomplete, or slow
+        bodies are never drained without a bound; their connection is closed.
+        """
+
+        raw_length = self.headers.get("Content-Length")
+        if raw_length is None:
+            return
+        try:
+            length = int(raw_length)
+        except (TypeError, ValueError):
+            self.close_connection = True
+            return
+        if length <= 0:
+            return
+        if length > self._MAX_UNAUTHORIZED_BODY_DRAIN:
+            self.close_connection = True
+            return
+
+        connection = self.connection
+        previous_timeout = connection.gettimeout()
+        try:
+            connection.settimeout(
+                self._UNAUTHORIZED_BODY_DRAIN_TIMEOUT_SECONDS
+            )
+            remaining = length
+            while remaining > 0:
+                chunk = self.rfile.read(min(remaining, 8192))
+                if not chunk:
+                    self.close_connection = True
+                    return
+                remaining -= len(chunk)
+        except (OSError, TimeoutError):
+            self.close_connection = True
+        finally:
+            connection.settimeout(previous_timeout)
 
     def _read_json_body(self) -> dict:
         length = int(self.headers.get("Content-Length", 0))
@@ -617,6 +945,8 @@ class RequestHandler(BaseHTTPRequestHandler):
     def _safe_handle(self, handler):
         try:
             handler()
+        except ValueError as e:
+            self._send_error(400, str(e))
         except Exception as e:
             logger.error(f"Error handling request: {traceback.format_exc()}")
             self._send_error(500, str(e))
@@ -624,24 +954,46 @@ class RequestHandler(BaseHTTPRequestHandler):
 
 class DebuggerHTTPServer(ThreadingMixIn, HTTPServer):
     """Threaded HTTP server with reference to the DebuggerServer."""
+
     daemon_threads = True
 
-    def __init__(self, address, handler_class, debugger_server: DebuggerServer):
+    def __init__(
+        self,
+        address,
+        handler_class,
+        debugger_server: DebuggerServer,
+        auth_token: str,
+    ):
+        normalized_auth_token = (auth_token or "").strip()
+        if not normalized_auth_token:
+            raise ValueError(
+                "GHIDRA_DEBUGGER_AUTH_TOKEN must be set to a nonblank value"
+            )
         self.debugger_server = debugger_server
+        self.auth_token = normalized_auth_token
         super().__init__(address, handler_class)
 
 
 def main():
     parser = argparse.ArgumentParser(description="GhidraMCP Debugger Server")
-    parser.add_argument("--port", type=int, default=8099,
-                        help="HTTP server port (default: 8099)")
-    parser.add_argument("--host", default="127.0.0.1",
-                        help="Bind address (default: 127.0.0.1)")
-    parser.add_argument("--exports-dir", type=str, default=None,
-                        help="Path to dll_exports/ directory")
-    parser.add_argument("--log-level", default="INFO",
-                        choices=["DEBUG", "INFO", "WARNING", "ERROR"])
+    parser.add_argument("--port", type=int, default=8099, help="HTTP server port (default: 8099)")
+    parser.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
+    parser.add_argument("--exports-dir", type=str, default=None, help="Path to dll_exports/ directory")
+    parser.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
     args = parser.parse_args()
+
+    auth_token = (os.getenv("GHIDRA_DEBUGGER_AUTH_TOKEN") or "").strip()
+    if not auth_token:
+        parser.error(
+            "GHIDRA_DEBUGGER_AUTH_TOKEN must be set to a nonblank value before "
+            "starting the debugger server."
+        )
+
+    if args.host not in {"127.0.0.1", "localhost"}:
+        parser.error(
+            "The debugger server contains process-control primitives and must "
+            "bind to loopback (127.0.0.1 or localhost)."
+        )
 
     logging.basicConfig(
         level=getattr(logging, args.log_level),
@@ -651,10 +1003,10 @@ def main():
     exports_dir = Path(args.exports_dir) if args.exports_dir else None
     ds = DebuggerServer(exports_dir)
 
-    server = DebuggerHTTPServer(
-        (args.host, args.port), RequestHandler, ds)
+    server = DebuggerHTTPServer((args.host, args.port), RequestHandler, ds, auth_token=auth_token)
 
     logger.info(f"Debugger server starting on {args.host}:{args.port}")
+    logger.info("Debugger HTTP authentication: enabled")
 
     def shutdown_handler(sig, frame):
         logger.info("Shutting down...")

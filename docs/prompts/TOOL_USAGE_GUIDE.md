@@ -397,65 +397,99 @@ Brute-force API-hash resolution. Iterates a candidate list through a hash functi
 
 Workflow: locate the hash function (`search_byte_patterns`, `detect_crypto_constants`, or `search_functions`), identify input/output registers (`get_function_variables` or `analyze_dataflow`), supply a candidate list per suspected source DLL, feed the target hash from the call site.
 
-### `debugger_*` families (GUI-only)
+### Native `debugger_*` and fallback `windbg_*` families (GUI-only)
 
-There are **two independent debugger tool families** with different backends. Pick by
-platform/target. Both require a CodeBrowser with the **Window > Debugger** view open.
+There are two independent debugger backends. Never attach both to one target.
 
-#### A. TraceRmi family — in-process, cross-platform (use this on Linux/macOS)
+#### A. Native Ghidra TraceRMI family — default
 
-Server-side `@McpTool` endpoints (`/debugger/*` in `DebuggerService.java`) that drive
-**Ghidra's own native debugger** via `TraceRmiLauncherService`. The launcher chosen at
-launch time selects the backend:
+The endpoint-backed `debugger_*` tools drive **Ghidra's own debugger** via
+`TraceRmiLauncherService`. This is the authoritative path because it creates a
+real Ghidra trace and updates snapshots, the Dynamic Listing, mappings, modules,
+registers, stacks, and logical breakpoints.
 
-- Linux ELF: `gdb`  ·  macOS Mach-O: `lldb`  ·  Windows PE: `dbgeng`
-
-Tools: `debugger_launch`, `debugger_launch_offers`, `debugger_status`, `debugger_resume`,
-`debugger_interrupt`, `debugger_step_{into,over,out}`, `debugger_{set,remove,list}_breakpoints`,
-`debugger_registers`, `debugger_read_memory`, `debugger_stack_trace`, `debugger_modules`,
-`debugger_traces`, `debugger_static_to_dynamic`, `debugger_dynamic_to_static`.
-
-These ship with the plugin and need no extra processes — they appear in `/mcp/schema`
-on every platform.
-
-**gdb-on-Linux workflow:**
+On Windows, prefer exact-PID attach through the bundled local dbgeng launcher:
 
 ```text
-1. In CodeBrowser: Window > Debugger  (one-time, GUI — TraceRmi is GUI-only)
-2. debugger_launch_offers()                  # lists gdb local/remote/ssh launchers
-3. debugger_launch(executable_path="...")    # starts the target under gdb
-4. debugger_set_breakpoint(...) / debugger_registers() / debugger_read_memory(...)
-5. debugger_step_into() / debugger_resume() / debugger_interrupt()
-6. debugger_static_to_dynamic(...) maps a Ghidra (static) address to the live
-   process; debugger_dynamic_to_static(...) goes the other way.
+1. Open/import the matching static program in CodeBrowser.
+2. debugger_capabilities(program="...")       # confirm local dbgeng attach
+3. debugger_processes(name="Fixture.exe")     # copy PID, path, start identity
+4. debugger_attach(                           # control action: approval required
+     pid=...,
+     expected_executable_path="...",
+     expected_start_identity="...",
+     program="<exact Ghidra project path from list_open_programs>",
+     timeout_seconds=60,
+     attach_flags=0)
+5. debugger_status()                          # backend, trace, snap, PID, state
+   debugger_threads()                         # live threads at this snapshot
+6. debugger_modules()                         # copy exact trace_module_path
+   debugger_static_to_dynamic(
+     address=..., program="<exact project path>",
+     trace_module_path="<copied module identity>")
+   debugger_dynamic_to_static(
+     address=..., program="<same exact project path>",
+     trace_module_path="<same module identity>")
+7. debugger_set_breakpoint(
+     address=..., program="<same exact project path>",
+     trace_module_path="<same module identity>")
+   debugger_resume() / debugger_interrupt()
+8. debugger_registers() / debugger_stack_trace() / debugger_read_memory(...)
+9. debugger_detach()                          # preserves the target process
 ```
 
-#### B. WinDbg proxy family — standalone dbgeng server (Windows only)
+Use exact project paths from `list_open_programs` and numeric PIDs.
+Process-name discovery never authorizes an attach. Treat an address mapping as valid only after a
+module-qualified static→runtime→static round trip in the current trace.
+`trace_module_path` is Ghidra's exact debugger object-model identity;
+`image_path_claim` is the recorder's filesystem-path claim. Do not substitute
+one for the other.
+Software breakpoint placement requires that same exact program/module mapping.
+Removal is authorized only by the session's physical-artifact ledger (the
+original bookmark evidence plus trace-breakpoint object identity), never by a
+user-visible breakpoint name. Ghidra 12.1.2 may replace the bookmark database
+ID while reconciling enabled state. Cleanup accepts a successor only when its
+exact address, type/category and ownership token match, the original physical
+ObjectKey/path/range/kinds remain exact, and the logical-breakpoint service
+links the artifacts exclusively. Deletion uses a dispatch-once journal;
+outcome-unknown actions are observed rather than replayed, and success requires
+three settled absence passes. If a concurrent or merged artifact makes
+ownership ambiguous, automatic cleanup and detach stop. After manually
+removing only the MCP-token artifact, retry `debugger_remove_breakpoint` at the
+recorded dynamic address to revalidate and clear the latch without deleting
+foreign breakpoints. Successful removal reports bookmark replacement,
+original/removed bookmark IDs, and removed trace paths.
+Ghidra must be started through the owner-controlled launcher, which supplies
+`GHIDRA_DEBUGGER_PYTHON` and `GHIDRA_DEBUGGER_WINDBG_DIR`; MCP callers cannot
+set or override those runtime paths.
 
-22 static bridge tools proxied to a standalone Python server via `GHIDRA_DEBUGGER_URL`
-(default `http://127.0.0.1:8099`), which wraps **dbgeng/WinDbg via `pybag`** —
-**Windows-only** (`pybag` requires `pywin32`). Adds dbgeng-specific capabilities the
-TraceRmi family doesn't have: attach-by-process-name, ordinal resolution, argument
-reads, and the trace/watch loops.
+The complete native family includes capability/process discovery, validated
+attach/detach, launch-offer inspection, status/traces/modules, registers/memory/
+stack, resume/interrupt/step in/over/out, logical breakpoint lifecycle, and
+both mapping directions.
 
-Tools: `debugger_attach`, `debugger_detach`, `debugger_continue`,
-`debugger_resolve_ordinal`, `debugger_read_args`, `debugger_trace_{function,stop,log,list}`,
-`debugger_watch_{memory,stop,log}` (plus dbgeng versions of status/step/breakpoint/
-registers/memory/stack/modules).
+`debugger_registers` and `debugger_read_memory` actively refresh the local
+Ghidra trace from the live target. They are intentionally not advertised as
+read-only MCP actions, even though they do not write to target memory or
+registers.
 
-**Registration is platform-gated** (`_debugger_enabled()` in the bridge): on non-Windows
-hosts with a local `GHIDRA_DEBUGGER_URL` these tools are **not registered** (they could
-never work), which also frees the shared `debugger_*` names for the TraceRmi family above.
-They register when: running on Windows, `GHIDRA_DEBUGGER_URL` points at a remote
-(Windows) host running the server, or `GHIDRA_DEBUGGER_TOOLS=1` forces them on.
+#### B. Standalone `windbg_*` diagnostic fallback — Windows, explicit opt-in
 
-> Naming note: where the two families share a name (e.g. `debugger_status`), only one
-> can hold the clean name. On non-Windows the TraceRmi tool wins; on Windows (both
-> active) the dbgeng proxy holds the clean name and the TraceRmi endpoint is suffixed
-> `_2` (e.g. `debugger_status_2`).
+The bridge can expose 31 `windbg_*` tools backed by the separate pybag service
+on loopback. They register only when all of the following are true:
 
-Use either family for: ground-truth validation after static analysis. After emulation
-resolves a hash, set a breakpoint on the resolved API and confirm the process calls it.
+- Windows host;
+- `GHIDRA_DEBUGGER_TOOLS=1`;
+- loopback `GHIDRA_DEBUGGER_URL`;
+- authenticated, compatible health response.
+
+This family is useful for bounded WinDbg-specific probes, ordinal resolution,
+argument reads, and experimental trace/watch loops. It does not replace a
+Ghidra trace. Keep it stopped for normal Ghidra analysis, never dual-attach,
+and do not treat its output as proof that the Dynamic Listing was updated.
+
+See [DEBUGGER_MCP_WORKFLOW.md](../DEBUGGER_MCP_WORKFLOW.md) for the live-test,
+cleanup, evidence, and permission contract.
 
 ## Function Tagging
 

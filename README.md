@@ -20,13 +20,13 @@
 >
 > If Ghidra MCP saves you time, consider [sponsoring the project](https://github.com/sponsors/bethington). One-time and recurring support both help fund compatibility updates, production hardening, docs, and new tooling.
 
-A production-ready Model Context Protocol (MCP) server that bridges Ghidra's powerful reverse engineering capabilities with modern AI tools and automation frameworks. **272 MCP tools**, battle-tested AI workflows, and the most comprehensive Ghidra-MCP integration available — now including P-code emulation, live debugger integration, and PCode-graph data flow analysis.
+A production-ready Model Context Protocol (MCP) server that bridges Ghidra's powerful reverse engineering capabilities with modern AI tools and automation frameworks. **276 catalogued Ghidra endpoint contracts plus bridge-management tools**, battle-tested AI workflows, and the most comprehensive Ghidra-MCP integration available — now including P-code emulation, native Ghidra TraceRMI debugging, and PCode-graph data flow analysis.
 
 ## Why Ghidra MCP?
 
 Most Ghidra MCP implementations give you a handful of read-only tools and call it a day. This project is different — it was built by a reverse engineer who uses it daily on real binaries, not as a demo.
 
-- **272 MCP tools** — 3x more than any competing implementation. Not just read operations — full write access for renaming, typing, commenting, structure creation, script execution, P-code emulation, and live debugging.
+- **276 catalogued Ghidra endpoint contracts, plus bridge-management tools** — not just read operations, but full write access for renaming, typing, commenting, structure creation, script execution, P-code emulation, and live debugging.
 - **Battle-tested AI workflows** — Proven documentation workflows (V5) refined across hundreds of functions. Includes step-by-step prompts, Hungarian notation reference, batch processing guides, and orphaned code discovery.
 - **Production-grade reliability** — Atomic transactions, batch operations (93% API call reduction), configurable timeouts, and graceful error handling. No silent failures.
 - **Cross-binary documentation transfer** — SHA-256 function hash matching propagates documentation across binary versions automatically. Document once, apply everywhere.
@@ -56,15 +56,16 @@ v5.0 moves conventions from "things to remember" into the tool layer, where they
 
 ### Core MCP Integration
 - **Full MCP Compatibility** — Complete implementation of Model Context Protocol
-- **272 MCP tools** — Comprehensive API surface covering every aspect of binary analysis
+- **276 catalogued endpoint contracts** — the runtime exposes only the routes
+  supported by its active Ghidra mode, plus bridge-management tools
 - **Production-Ready Reliability** — Atomic transactions, batch operations, configurable timeouts
 - **Real-time Analysis** — Live integration with Ghidra's analysis engine
 
 > **Compatibility note:** MCP tool names are normalized for GitHub Copilot CLI
 > and CAPI validation. Exposed tool names use lowercase letters, digits,
-> underscores, and hyphens only; nested HTTP paths such as `/debugger/status`
-> are advertised as names like `debugger_status_2` when needed to avoid
-> collisions with static bridge tools.
+> underscores, and hyphens only. Native Ghidra TraceRMI endpoints use the
+> `debugger_*` namespace. The optional standalone WinDbg diagnostic fallback
+> uses `windbg_*`, preventing debugger-tool collisions.
 
 ### Binary Analysis Capabilities
 - **Function Analysis** — Decompilation, call graphs, cross-references, completeness scoring
@@ -75,9 +76,10 @@ v5.0 moves conventions from "things to remember" into the tool layer, where they
 - **Memory & Data Inspection** — Raw memory reads, byte pattern search, array boundary detection
 - **Cross-Binary Documentation** — Function hash matching and documentation propagation across versions
 
-### Dynamic Analysis (v5.4.0)
+### Dynamic Analysis
 - **P-code Emulation** — Run any function in isolation via Ghidra's `EmulatorHelper`; brute-force API hash resolution in milliseconds
-- **Live Debugger Integration** — 17 Java endpoints + 22 Python bridge tools over Ghidra's TraceRmi framework (dbgeng on Windows PE, gdb/lldb otherwise): attach, step, breakpoints, registers, memory reads, non-breaking function tracing, ASLR-aware static↔dynamic address translation
+- **Native Live Debugger Integration** — 22 bounded Ghidra TraceRMI endpoints for local Windows `dbgeng`: exact PID/path/start-identity attach, exact static-program project-path/hash binding, target-preserving detach, stepping, dynamically addressed breakpoints with static-program/module provenance, registers, memory, stacks, modules, real trace snapshots, and static↔dynamic translation. Run-control acceptance is a dispatch receipt; verify the resulting trace state by polling.
+- **Explicit WinDbg Fallback** — 31 separately named `windbg_*` bridge tools are available only after a Windows operator opts in and starts the authenticated loopback diagnostic service
 
 ### AI-Powered Reverse Engineering Workflows
 - **Function Documentation Workflow V5** — 7-step process for complete function documentation with Hungarian notation, type auditing, and automated verification scoring
@@ -370,9 +372,12 @@ covers every selector that picks an open program: plain `program=` and the
 cross-program tools' `source_program`/`target_program` or `program_a`/`program_b`
 (declared required, but the server still falls back to the current program when
 one arrives empty). A forgotten selector surfaces as a loud error on the first
-bad call instead of a silent write to the wrong binary. Tools with no program
-selector (`open_program` and `close_program` take `path`/`name`) are unaffected.
-Off by default: with the variable unset the bridge sends calls unchanged.
+bad call instead of a silent write to the wrong binary. `open_program` and
+`close_program` remain available because their `path`/`name` identities are
+explicit. The selector-free `tool_goto_address` and `tool_launch_codebrowser`
+GUI convenience routes are hidden from the strict bridge because they can fall
+back to mutable CodeBrowser state. Off by default: with the variable unset the
+bridge sends calls unchanged and both GUI convenience routes remain available.
 
 #### Reducing tool-context overhead
 
@@ -392,25 +397,50 @@ model **discover** the rest on demand instead of registering everything:
 `search_tools` works in both eager and `--lazy` modes, so agents that honor
 `tools/list_changed` get full discovery without the upfront context cost.
 
-#### Optional: Start the standalone debugger server
-```bash
+When a dynamic group is loaded, refresh or reload the MCP tool list in the
+client after `tools/list_changed` before calling the new tool. In OpenCode, an
+MCP tool is exposed with its configured server prefix, so a qualification tool
+appears as `ghidra_qualification_<tool>`, not as an invented unprefixed name.
+
+> **Isolated qualification exception:** project-local OpenCode qualification
+> uses one strict direct-TCP endpoint at `127.0.0.1:18089`. Its UDS discovery,
+> TCP scanning, and `connect_instance` retargeting are intentionally disabled;
+> an `UDS transport is disabled by strict single-URL mode` message is expected.
+> The ordinary discovery guidance in this README is for normal deployments.
+> See [isolated fixture qualification](docs/qualification/FIXTURE_QUALIFICATION.md)
+> and the [native debugger workflow](docs/DEBUGGER_MCP_WORKFLOW.md).
+
+#### Expert fallback: Start the standalone WinDbg diagnostic server
+```powershell
 uv sync --group debugger
+$env:GHIDRA_DEBUGGER_AUTH_TOKEN = (
+  & uv run python -c "import secrets; print(secrets.token_urlsafe(48))"
+).Trim()
 uv run python -m debugger
 ```
 
-The debugger server listens on `http://127.0.0.1:8099/` by default and is
-required for the `debugger_*` proxy tools exposed by the MCP bridge.
+The native `debugger_*` tools do **not** require this service. They drive
+Ghidra's own TraceRMI debugger and are the default. The standalone server is
+an expert diagnostic fallback for the separately named `windbg_*` tools. It
+listens on `http://127.0.0.1:8099/`, requires
+`GHIDRA_DEBUGGER_TOOLS=1` before the bridge will advertise it, and refuses to
+start unless `GHIDRA_DEBUGGER_AUTH_TOKEN` is nonblank. Start the bridge from
+the same environment so both processes receive the same strong token.
 
 Debugger server flags:
 
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--port` | `8099` | HTTP server port |
-| `--host` | `127.0.0.1` | Bind address (`0.0.0.0` to expose on LAN) |
+| `--host` | `127.0.0.1` | Loopback bind (`127.0.0.1` or `localhost` only; non-loopback binds are refused) |
 | `--exports-dir` | — | Path to a `dll_exports/` directory for ordinal-to-name resolution |
 | `--log-level` | `INFO` | `DEBUG`, `INFO`, `WARNING`, or `ERROR` |
 
-Set `GHIDRA_DEBUGGER_URL` in `.env` if you change the default port or host so the bridge can find it.
+Set `GHIDRA_DEBUGGER_URL` if you change the loopback port. A nonblank
+`GHIDRA_DEBUGGER_AUTH_TOKEN` is mandatory, and the server and bridge must
+receive the same value. Never run the
+native TraceRMI and standalone fallback backends against the same target.
+See [Native Ghidra debugger workflow](docs/DEBUGGER_MCP_WORKFLOW.md).
 
 #### In Ghidra
 1. Start Ghidra and open a **CodeBrowser** window
@@ -448,6 +478,22 @@ GhidraMCP is designed for **localhost-only development**. The default configurat
 | `GHIDRA_MCP_AUTH_TOKEN` | When set, every HTTP request must carry `Authorization: Bearer <token>`. Timing-safe comparison. `/mcp/health`, `/health`, `/check_connection` are exempt. |
 | `GHIDRA_MCP_ALLOW_SCRIPTS` | Set to `1`, `true`, or `yes` to enable `/run_script_inline` and `/run_ghidra_script`. **Off by default as of v5.4.1** — these endpoints execute arbitrary Java against the Ghidra process. In headless mode this also triggers OSGi `BundleHost` initialization at server startup (Felix framework, ~hundreds of ms); leave it off if you don't need script execution. |
 | `GHIDRA_MCP_FILE_ROOT` | When set to a directory path, filesystem-path endpoints (`/load_program`, `/import_file`, `/open_project`, `/delete_file`, etc.) canonicalize the input and require it to fall under this root. Prevents path-traversal. |
+
+### MCP tool safety metadata
+
+The bridge publishes MCP-standard `readOnlyHint`, `destructiveHint`,
+`idempotentHint`, and—where known—`openWorldHint` metadata. Classification is
+fail-conservative and explicitly handles the API's historical method
+exceptions, so clients do not have to guess risk from a tool name or GET/POST
+alone.
+
+These fields are hints for client displays and approval flows, not an
+authorization boundary. In particular, `openWorldHint=false` only describes
+the local-only debugger lane; it does not make process control, a debugger
+attach, or a live-memory capture harmless or pre-approved. Keep client
+allow/ask/deny rules and the server-side controls above enabled. See
+[docs/MCP_TOOL_SAFETY.md](docs/MCP_TOOL_SAFETY.md) for the classification and
+endpoint-maintenance procedure.
 
 Name-quality enforcement is separate from security. By default,
 `rename_function_by_address` and global write endpoints reject names that fail
@@ -545,12 +591,16 @@ bridge-mcp-ghidra
 
 ### `python -m debugger` fails with `ModuleNotFoundError` for `pybag` or `comtypes`
 
-**Cause:** The standalone debugger server uses optional Windows-only Python
-dependencies that are not installed by default.
+**Cause:** The optional standalone `windbg_*` diagnostic fallback uses
+Windows-only Python dependencies that are not installed by default. Native
+Ghidra `debugger_*` tools do not use these packages.
 
 **Solution:**
-```text
+```powershell
 uv sync --group debugger
+$env:GHIDRA_DEBUGGER_AUTH_TOKEN = (
+  & uv run python -c "import secrets; print(secrets.token_urlsafe(48))"
+).Trim()
 uv run python -m debugger
 ```
 
@@ -608,7 +658,8 @@ python -m tools.setup install-ghidra-deps --ghidra-path "C:\ghidra_12.1.2_PUBLIC
 
 ## 📊 Production Performance
 
-- **MCP Tools**: 272 tools fully implemented
+- **MCP catalog**: 276 endpoint contracts; the live schema selects the
+  callable subset for the active Ghidra mode
 - **Speed**: Sub-second response for most operations
 - **Efficiency**: 93% reduction in API calls via batch operations
 - **Reliability**: Atomic transactions with all-or-nothing semantics
@@ -619,7 +670,7 @@ python -m tools.setup install-ghidra-deps --ghidra-path "C:\ghidra_12.1.2_PUBLIC
 
 <!-- BEGIN GENERATED API REFERENCE (tools/gen_readme_api_reference.py) -->
 
-272 MCP tools backed by HTTP endpoints, grouped by catalog category. Generated from [tests/endpoints.json](tests/endpoints.json) by `python -m tools.gen_readme_api_reference --write`; the live schema at `/mcp/schema` is authoritative at runtime. Usage patterns: [docs/prompts/TOOL_USAGE_GUIDE.md](docs/prompts/TOOL_USAGE_GUIDE.md).
+276 catalogued HTTP endpoint contracts, grouped by category. Generated from [tests/endpoints.json](tests/endpoints.json) by `python -m tools.gen_readme_api_reference --write`; the live schema at `/mcp/schema` is authoritative at runtime. Usage patterns: [docs/prompts/TOOL_USAGE_GUIDE.md](docs/prompts/TOOL_USAGE_GUIDE.md).
 
 ### Program & Session Management
 
@@ -930,28 +981,32 @@ Available on the standalone headless server (`GhidraMCPHeadlessServer`).
 - `server_version_control_undo_checkout` - Undo a file checkout
 - `server_version_history` - Get version history for a file
 
-### Debugger (Ghidra TraceRmi — GUI only)
+### Debugger (native Ghidra TraceRMI — GUI only)
 
-On Windows hosts where the bridge's WinDbg debugger proxy is active (`GHIDRA_DEBUGGER_URL`), colliding names get a `_2` suffix (e.g. `debugger_status_2`).
+These `debugger_*` tools drive Ghidra's own trace, snapshots, Dynamic Listing, mappings, and logical breakpoints. The optional standalone WinDbg diagnostic fallback is separately named `windbg_*`, so it cannot shadow this native tool family.
 
+- `debugger_attach` - Attach Ghidra's exact local dbgeng TraceRMI launcher to one numeric PID after required path/start identity checks
+- `debugger_capabilities` - Describe the bounded native Ghidra TraceRMI dbgeng debugger lane
+- `debugger_detach` - Detach the native TraceRMI debug session while preserving the target process
 - `debugger_dynamic_to_static` - Translate a runtime dynamic address from the current trace back to a static Ghidra program address
 - `debugger_interrupt` - Interrupt (break into) the running target
-- `debugger_launch` - Launch an executable through Ghidra's Trace RMI debugger launcher
 - `debugger_launch_offers` - List available debugger launch/attach options for the current program
-- `debugger_list_breakpoints` - List all breakpoints in the current trace
-- `debugger_modules` - List modules (DLLs/EXEs) loaded in the debugged process
-- `debugger_read_memory` - Read memory from the debugged process
-- `debugger_registers` - Read CPU registers from the current debug trace snapshot
-- `debugger_remove_breakpoint` - Remove a breakpoint at an address
+- `debugger_list_breakpoints` - List breakpoints valid at the current native trace snapshot
+- `debugger_modules` - List live trace modules with explicit object-model and image-path-claim identities
+- `debugger_processes` - List at most 100 local processes with PID, executable identity, and start identity
+- `debugger_read_memory` - Force and return 1-4096 bytes of live target memory at the present snapshot
+- `debugger_registers` - Force and return live CPU registers for the target's present snapshot
+- `debugger_remove_breakpoint` - Remove only the exact physical artifacts ledgered for an MCP-owned breakpoint
 - `debugger_resume` - Resume execution of the debugged process
-- `debugger_set_breakpoint` - Set a software execution breakpoint at an address in the trace
-- `debugger_stack_trace` - Get the call stack backtrace for the current thread
+- `debugger_set_breakpoint` - Set one mapped software execution breakpoint and ledger its exact physical artifacts
+- `debugger_stack_trace` - Return the present-snapshot call stack for the PID-owned current thread
 - `debugger_static_to_dynamic` - Translate a static Ghidra program address to a runtime dynamic address in the current trace
-- `debugger_status` - Get debugger status: active trace, thread, execution state, module count
+- `debugger_status` - Get native debugger lifecycle and MCP-owned session snapshot state
 - `debugger_step_into` - Single-step into the next instruction (follows calls)
 - `debugger_step_out` - Step out of the current function (run to return)
 - `debugger_step_over` - Step over the next instruction (does not follow calls)
-- `debugger_traces` - List all open debug traces
+- `debugger_threads` - List live threads in the current native trace snapshot
+- `debugger_traces` - List only the MCP-owned native trace; returns empty before attach or while its session cannot be safely leased
 
 ### System
 
@@ -959,7 +1014,7 @@ On Windows hosts where the bridge's WinDbg debugger proxy is active (`GHIDRA_DEB
 
 ### Bridge Static Tools
 
-Defined in the Python bridge itself (instance discovery, tool-group management); always available even before a Ghidra connection. The bridge also proxies 22 `debugger_*` WinDbg tools when `GHIDRA_DEBUGGER_URL` points at the standalone debugger server.
+Defined in the Python bridge itself (instance discovery, tool-group management); always available even before a Ghidra connection. On Windows, the bridge can additionally expose 31 `windbg_*` diagnostic fallback tools only when `GHIDRA_DEBUGGER_TOOLS=1` and an authenticated loopback `GHIDRA_DEBUGGER_URL` passes its health probe.
 
 - `check_tools` - Report which tools are currently registered and callable
 - `connect_instance` - Connect the bridge to a specific Ghidra instance
@@ -989,8 +1044,8 @@ See [CHANGELOG.md](CHANGELOG.md) for version history.
 
 ### Components
 
-- **python/bridge_mcp_ghidra/** — Python MCP server package (ships as the `ghidra-mcp-bridge` wheel; `bridge-mcp-ghidra` console script) that translates MCP protocol to HTTP calls (225 catalog entries)
-- **GhidraMCP.jar** — Ghidra plugin that exposes analysis capabilities via HTTP (175 GUI endpoints)
+- **python/bridge_mcp_ghidra/** — Python MCP server package (ships as the `ghidra-mcp-bridge` wheel; `bridge-mcp-ghidra` console script) that translates MCP protocol to HTTP calls (276 catalog entries)
+- **GhidraMCP.jar** — Ghidra plugin that exposes analysis capabilities through an audited 239-route GUI-safe MCP schema plus compatibility HTTP contexts
 - **GhidraMCPHeadlessServer** — Standalone headless server — 183 endpoints, no GUI required
 - **ghidra_scripts/** — Collection of automation scripts for common tasks
 
@@ -1068,17 +1123,17 @@ python -m tools.setup --help
 ```
 ghidra-mcp/
 ├── pyproject.toml           # uv project (ghidra-mcp-bridge wheel + dependency groups)
-├── python/bridge_mcp_ghidra/ # MCP server package (Python, 225 catalog entries)
+├── python/bridge_mcp_ghidra/ # MCP server package (Python, 276 catalog entries)
 ├── src/main/java/           # Ghidra plugin + headless server (Java)
 │   └── com/xebyte/
-│       ├── GhidraMCPPlugin.java         # GUI plugin (196 endpoints)
+│       ├── GhidraMCPPlugin.java         # GUI plugin + audited GUI-safe schema
 │       ├── headless/                    # Headless server (183 endpoints)
 │       └── core/                        # Shared service layer (12 services)
 ├── debugger/                # Optional standalone debugger server (port 8099)
 ├── ghidra_scripts/          # Automation scripts for batch workflows
 ├── tests/                   # Python unit tests + endpoint catalog
 │   ├── unit/               # Catalog consistency, schema, tool function tests
-│   └── endpoints.json      # Endpoint specification (225 entries)
+│   └── endpoints.json      # Endpoint specification (276 entries)
 ├── docs/                    # Documentation
 │   ├── prompts/            # AI workflow prompts (V5 documentation workflows)
 │   ├── releases/           # Version release notes

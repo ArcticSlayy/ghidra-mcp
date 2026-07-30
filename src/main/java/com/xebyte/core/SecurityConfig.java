@@ -181,8 +181,12 @@ public final class SecurityConfig {
      * folder scope. Always returns {@code true} when no scope is configured
      * (default — preserves general-user behavior).
      *
-     * Uses the {@code path == prefix || path.startsWith(prefix + "/")} idiom
-     * to prevent prefix-collision attacks (e.g. {@code /Mods/PD2-S12-OTHER}
+     * A scope of {@code "/"} deliberately covers the whole Ghidra project
+     * domain.  This is useful for an isolated per-run project: its filesystem
+     * location is not a Ghidra {@code DomainFile} path, so the safe scope is
+     * the domain root rather than that Windows directory.  All non-root
+     * scopes use the collision-safe {@code path == prefix ||
+     * path.startsWith(prefix + "/")} idiom (e.g. {@code /Mods/PD2-S12-OTHER}
      * does NOT match scope {@code /Mods/PD2-S12}).
      *
      * @param domainFilePath the project-relative path of a Ghidra DomainFile
@@ -207,6 +211,9 @@ public final class SecurityConfig {
     public static boolean pathWithinScope(String domainFilePath, String scopePrefix) {
         if (scopePrefix == null) return true;
         if (domainFilePath == null) return true;
+        // DomainFile paths are rooted with '/'.  Do not append another slash
+        // here: "/" + "/" would only match malformed "//child" paths.
+        if ("/".equals(scopePrefix)) return domainFilePath.startsWith("/");
         if (domainFilePath.equals(scopePrefix)) return true;
         return domainFilePath.startsWith(scopePrefix + "/");
     }

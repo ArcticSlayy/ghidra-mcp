@@ -20,6 +20,7 @@ JAVA_SRC = PROJECT_ROOT / "src" / "main" / "java" / "com" / "xebyte"
 CORE_SRC = JAVA_SRC / "core"
 POM_XML = PROJECT_ROOT / "pom.xml"
 PYPROJECT_TOML = PROJECT_ROOT / "pyproject.toml"
+OPENCODE_CONFIG = PROJECT_ROOT / "opencode.jsonc"
 # The bridge is now a package split across modules under python/.
 BRIDGE_PKG = PROJECT_ROOT / "python" / "bridge_mcp_ghidra"
 ENDPOINTS_JSON = PROJECT_ROOT / "tests" / "endpoints.json"
@@ -171,6 +172,23 @@ class TestBridgeConfiguration(unittest.TestCase):
         # The thin bridge uses stdlib http.client, not requests
         self.assertNotIn("import requests", content)
 
+    def test_opencode_qualification_timeout_covers_native_debugger_ceiling(self):
+        """OpenCode must outlive the bridge's attach/detach deadline margins."""
+        content = OPENCODE_CONFIG.read_text(encoding="utf-8")
+        config = json.loads(re.sub(r"(?m)^\s*//.*$", "", content))
+        qualification = config["mcp"]["ghidra_qualification"]
+        from bridge_mcp_ghidra import get_timeout
+
+        bridge_ceiling_ms = max(
+            get_timeout("/debugger/attach", {"timeout_seconds": 120}),
+            get_timeout("/debugger/detach"),
+        ) * 1_000
+        self.assertGreater(
+            qualification["timeout"],
+            bridge_ceiling_ms,
+            "OpenCode can hide a conclusive native attach/detach response",
+        )
+
 
 class TestJavaArchitecture(unittest.TestCase):
     """Verify Java architectural invariants."""
@@ -223,7 +241,19 @@ class TestJavaArchitecture(unittest.TestCase):
         """Manual createContext registrations need explicit GUI/headless parity."""
         gui_file = JAVA_SRC / "GhidraMCPPlugin.java"
         headless_file = JAVA_SRC / "headless" / "GhidraMCPHeadlessServer.java"
-        gui = set(re.findall(r'server\.createContext\("([^"]+)"', gui_file.read_text()))
+        gui_text = gui_file.read_text()
+        gui = set(re.findall(
+            r'(?:server|candidateServer)\.createContext\("([^"]+)"',
+            gui_text,
+        ))
+        # Direct GUI routes that are intentionally safe for the dynamic MCP
+        # schema register through this audited allowlist helper instead of a
+        # raw createContext call. They remain real GUI HTTP contexts for the
+        # parity calculation.
+        gui.update(re.findall(
+            r'registerSchemaGuiRoute\([^,\n]+,[^,\n]+,\s*"([^"]+)"',
+            gui_text,
+        ))
         headless = set(re.findall(r'safeContext\("([^"]+)"', headless_file.read_text()))
         annotated = set()
         for java_file in list(CORE_SRC.glob("*Service.java")) + list((JAVA_SRC / "headless").glob("*Service.java")):

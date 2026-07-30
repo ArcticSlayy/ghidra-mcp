@@ -38,9 +38,7 @@ class TestGetSocketDir(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if k != "XDG_RUNTIME_DIR"}
         env["TMPDIR"] = "/custom/tmp"
         env["USER"] = "testuser"
-        with patch.dict(os.environ, env, clear=True), patch(
-            "os.getuid", return_value=9_999_999, create=True
-        ):
+        with patch.dict(os.environ, env, clear=True), patch("os.getuid", return_value=9_999_999, create=True):
             from bridge_mcp_ghidra import get_socket_dir
 
             result = get_socket_dir()
@@ -67,6 +65,7 @@ class TestTcpPortScan(unittest.TestCase):
             def __init__(self, status, body):
                 self.status = status
                 self._body = body
+
             def read(self):
                 return self._body.encode("utf-8") if isinstance(self._body, str) else self._body
 
@@ -77,11 +76,14 @@ class TestTcpPortScan(unittest.TestCase):
                 self._resp = port_to_response.get(port)
                 if self._resp is None:
                     raise ConnectionRefusedError(f"no listener on {port}")
+
             def request(self, method, url):
                 pass
+
             def getresponse(self):
                 status, body = self._resp
                 return FakeResponse(status, body)
+
             def close(self):
                 pass
 
@@ -92,10 +94,12 @@ class TestTcpPortScan(unittest.TestCase):
         from unittest.mock import patch
         import bridge_mcp_ghidra as bridge
 
-        FakeConn = self._make_fake_conn({
-            8089: (200, json.dumps({"project": "other"})),
-            8090: (200, json.dumps({"project": "wanted"})),
-        })
+        FakeConn = self._make_fake_conn(
+            {
+                8089: (200, json.dumps({"project": "other"})),
+                8090: (200, json.dumps({"project": "wanted"})),
+            }
+        )
         with patch("http.client.HTTPConnection", FakeConn):
             result = bridge._scan_tcp_for_project("wanted", start_port=8089, range_size=4, timeout=0.5)
         self.assertEqual(result, "http://127.0.0.1:8090")
@@ -106,10 +110,12 @@ class TestTcpPortScan(unittest.TestCase):
         from unittest.mock import patch
         import bridge_mcp_ghidra as bridge
 
-        FakeConn = self._make_fake_conn({
-            8089: (200, json.dumps({"project": "unrelated"})),
-            8090: (200, json.dumps({"project": "alsoNot"})),
-        })
+        FakeConn = self._make_fake_conn(
+            {
+                8089: (200, json.dumps({"project": "unrelated"})),
+                8090: (200, json.dumps({"project": "alsoNot"})),
+            }
+        )
         with patch("http.client.HTTPConnection", FakeConn):
             result = bridge._scan_tcp_for_project("wanted", start_port=8089, range_size=4, timeout=0.5)
         self.assertIsNone(result)
@@ -130,9 +136,11 @@ class TestTcpPortScan(unittest.TestCase):
         from unittest.mock import patch
         import bridge_mcp_ghidra as bridge
 
-        FakeConn = self._make_fake_conn({
-            8089: (200, json.dumps({"project": "MyProjectVariant"})),
-        })
+        FakeConn = self._make_fake_conn(
+            {
+                8089: (200, json.dumps({"project": "MyProjectVariant"})),
+            }
+        )
         with patch("http.client.HTTPConnection", FakeConn):
             result = bridge._scan_tcp_for_project("MyProject", start_port=8089, range_size=4, timeout=0.5)
         self.assertEqual(result, "http://127.0.0.1:8089")
@@ -143,10 +151,12 @@ class TestTcpPortScan(unittest.TestCase):
         from unittest.mock import patch
         import bridge_mcp_ghidra as bridge
 
-        FakeConn = self._make_fake_conn({
-            8089: (200, json.dumps({"project": "Diablo2Mod"})),  # substring of "Diablo2"
-            8091: (200, json.dumps({"project": "Diablo2"})),     # exact match
-        })
+        FakeConn = self._make_fake_conn(
+            {
+                8089: (200, json.dumps({"project": "Diablo2Mod"})),  # substring of "Diablo2"
+                8091: (200, json.dumps({"project": "Diablo2"})),  # exact match
+            }
+        )
         with patch("http.client.HTTPConnection", FakeConn):
             result = bridge._scan_tcp_for_project("Diablo2", start_port=8089, range_size=4, timeout=0.5)
         self.assertEqual(result, "http://127.0.0.1:8091")
@@ -157,9 +167,11 @@ class TestTcpPortScan(unittest.TestCase):
         from unittest.mock import patch
         import bridge_mcp_ghidra as bridge
 
-        FakeConn = self._make_fake_conn({
-            8089: (200, json.dumps({"data": {"project": "wanted"}})),
-        })
+        FakeConn = self._make_fake_conn(
+            {
+                8089: (200, json.dumps({"data": {"project": "wanted"}})),
+            }
+        )
         with patch("http.client.HTTPConnection", FakeConn):
             result = bridge._scan_tcp_for_project("wanted", start_port=8089, range_size=2, timeout=0.5)
         self.assertEqual(result, "http://127.0.0.1:8089")
@@ -191,11 +203,13 @@ class TestConnectInstanceTcpFallback(unittest.TestCase):
 
         instances = [{"socket": "/tmp/ghidra-123.sock", "pid": 123}]
 
-        with patch.object(bridge.discovery, "discover_instances", return_value=instances), \
-             patch.object(bridge.discovery, "_scan_tcp_for_project", return_value="http://127.0.0.1:8090") as scan, \
-             patch.object(bridge.static_tools, "validate_server_url", return_value=True), \
-             patch.object(bridge.registry, "_fetch_and_register_schema", return_value=0), \
-             patch.object(bridge.static_tools, "os") as mock_os:
+        with (
+            patch.object(bridge.discovery, "discover_instances", return_value=instances),
+            patch.object(bridge.discovery, "_scan_tcp_for_project", return_value="http://127.0.0.1:8090") as scan,
+            patch.object(bridge.static_tools, "validate_server_url", return_value=True),
+            patch.object(bridge.registry, "_fetch_and_register_schema", return_value=0),
+            patch.object(bridge.static_tools, "os") as mock_os,
+        ):
             mock_os.getenv.return_value = None
             bridge.state._full_schema = []
             bridge.state._loaded_groups.clear()
@@ -216,9 +230,11 @@ class TestConnectInstanceTcpFallback(unittest.TestCase):
             {"socket": "/tmp/ghidra-456.sock", "pid": 456, "project": "also_other"},
         ]
 
-        with patch.object(bridge.discovery, "discover_instances", return_value=instances), \
-             patch.object(bridge.discovery, "_scan_tcp_for_project") as scan, \
-             patch.object(bridge.static_tools, "os") as mock_os:
+        with (
+            patch.object(bridge.discovery, "discover_instances", return_value=instances),
+            patch.object(bridge.discovery, "_scan_tcp_for_project") as scan,
+            patch.object(bridge.static_tools, "os") as mock_os,
+        ):
             mock_os.getenv.return_value = None
 
             result = asyncio.run(bridge.connect_instance("wanted"))
@@ -234,9 +250,11 @@ class TestConnectInstanceTcpFallback(unittest.TestCase):
 
         instances = [{"socket": "/tmp/ghidra-123.sock", "pid": 123, "project": "wanted"}]
 
-        with patch.object(bridge.discovery, "discover_instances", return_value=instances), \
-             patch.object(bridge.transport, "uds_supported", return_value=True), \
-             patch.object(bridge.registry, "_fetch_and_register_schema", return_value=0):
+        with (
+            patch.object(bridge.discovery, "discover_instances", return_value=instances),
+            patch.object(bridge.transport, "uds_supported", return_value=True),
+            patch.object(bridge.registry, "_fetch_and_register_schema", return_value=0),
+        ):
             bridge.state._full_schema = []
             bridge.state._loaded_groups.clear()
 
@@ -253,19 +271,23 @@ class TestConnectInstanceTcpFallback(unittest.TestCase):
         with no port scan (the scan could pick a different instance)."""
         import bridge_mcp_ghidra as bridge
 
-        instances = [{
-            "socket": r"F:\tmp\ghidra-mcp-benam\ghidra-9020.sock",
-            "pid": 9020,
-            "project": "diablo2",
-            "url": "http://127.0.0.1:8089",
-        }]
+        instances = [
+            {
+                "socket": r"F:\tmp\ghidra-mcp-benam\ghidra-9020.sock",
+                "pid": 9020,
+                "project": "diablo2",
+                "url": "http://127.0.0.1:8089",
+            }
+        ]
 
-        with patch.object(bridge.discovery, "discover_instances", return_value=instances), \
-             patch.object(bridge.transport, "uds_supported", return_value=False), \
-             patch.object(bridge.discovery, "_scan_tcp_for_project") as scan, \
-             patch.object(bridge.static_tools, "validate_server_url", return_value=True), \
-             patch.object(bridge.registry, "_fetch_and_register_schema", return_value=0), \
-             patch.object(bridge.static_tools, "os") as mock_os:
+        with (
+            patch.object(bridge.discovery, "discover_instances", return_value=instances),
+            patch.object(bridge.transport, "uds_supported", return_value=False),
+            patch.object(bridge.discovery, "_scan_tcp_for_project") as scan,
+            patch.object(bridge.static_tools, "validate_server_url", return_value=True),
+            patch.object(bridge.registry, "_fetch_and_register_schema", return_value=0),
+            patch.object(bridge.static_tools, "os") as mock_os,
+        ):
             mock_os.getenv.return_value = None
             bridge.state._full_schema = []
             bridge.state._loaded_groups.clear()
@@ -285,19 +307,22 @@ class TestConnectInstanceTcpFallback(unittest.TestCase):
         rather than refusing outright."""
         import bridge_mcp_ghidra as bridge
 
-        instances = [{
-            "socket": r"F:\tmp\ghidra-mcp-benam\ghidra-9020.sock",
-            "pid": 9020,
-            "project": "diablo2",
-        }]
+        instances = [
+            {
+                "socket": r"F:\tmp\ghidra-mcp-benam\ghidra-9020.sock",
+                "pid": 9020,
+                "project": "diablo2",
+            }
+        ]
 
-        with patch.object(bridge.discovery, "discover_instances", return_value=instances), \
-             patch.object(bridge.transport, "uds_supported", return_value=False), \
-             patch.object(bridge.discovery, "_scan_tcp_for_project",
-                          return_value="http://127.0.0.1:8093") as scan, \
-             patch.object(bridge.static_tools, "validate_server_url", return_value=True), \
-             patch.object(bridge.registry, "_fetch_and_register_schema", return_value=0), \
-             patch.object(bridge.static_tools, "os") as mock_os:
+        with (
+            patch.object(bridge.discovery, "discover_instances", return_value=instances),
+            patch.object(bridge.transport, "uds_supported", return_value=False),
+            patch.object(bridge.discovery, "_scan_tcp_for_project", return_value="http://127.0.0.1:8093") as scan,
+            patch.object(bridge.static_tools, "validate_server_url", return_value=True),
+            patch.object(bridge.registry, "_fetch_and_register_schema", return_value=0),
+            patch.object(bridge.static_tools, "os") as mock_os,
+        ):
             mock_os.getenv.return_value = None
             bridge.state._full_schema = []
             bridge.state._loaded_groups.clear()
@@ -327,15 +352,19 @@ class TestAutoConnectWindowsTcp(unittest.TestCase):
     def test_single_instance_auto_connects_via_enriched_url(self):
         import bridge_mcp_ghidra as bridge
 
-        one = [{
-            "socket": r"F:\tmp\ghidra-mcp-benam\ghidra-9020.sock",
-            "pid": 9020,
-            "project": "diablo2",
-            "url": "http://127.0.0.1:8089",
-        }]
-        with patch.object(bridge.discovery, "discover_instances", return_value=one), \
-             patch.object(bridge.transport, "uds_supported", return_value=False), \
-             patch.object(bridge.registry, "_fetch_and_register_schema", return_value=7):
+        one = [
+            {
+                "socket": r"F:\tmp\ghidra-mcp-benam\ghidra-9020.sock",
+                "pid": 9020,
+                "project": "diablo2",
+                "url": "http://127.0.0.1:8089",
+            }
+        ]
+        with (
+            patch.object(bridge.discovery, "discover_instances", return_value=one),
+            patch.object(bridge.transport, "uds_supported", return_value=False),
+            patch.object(bridge.registry, "_fetch_and_register_schema", return_value=7),
+        ):
             bridge.state._active_socket = None
             bridge.state._active_tcp = None
             bridge.state._transport_mode = "none"
@@ -382,9 +411,11 @@ class TestTryReconnectTransportRouting(unittest.TestCase):
         import bridge_mcp_ghidra as bridge
 
         inst = self._instance(url="http://127.0.0.1:8089")
-        with patch.object(bridge.discovery, "discover_instances", return_value=[inst]), \
-             patch.object(bridge.transport, "uds_supported", return_value=True), \
-             patch.object(bridge.registry, "_fetch_and_register_schema", return_value=0):
+        with (
+            patch.object(bridge.discovery, "discover_instances", return_value=[inst]),
+            patch.object(bridge.transport, "uds_supported", return_value=True),
+            patch.object(bridge.registry, "_fetch_and_register_schema", return_value=0),
+        ):
             self.assertTrue(bridge.dispatch._try_reconnect())
 
         self.assertEqual(bridge.state._transport_mode, "uds")
@@ -395,9 +426,11 @@ class TestTryReconnectTransportRouting(unittest.TestCase):
         import bridge_mcp_ghidra as bridge
 
         inst = self._instance(url="http://127.0.0.1:8089")
-        with patch.object(bridge.discovery, "discover_instances", return_value=[inst]), \
-             patch.object(bridge.transport, "uds_supported", return_value=False), \
-             patch.object(bridge.registry, "_fetch_and_register_schema", return_value=0):
+        with (
+            patch.object(bridge.discovery, "discover_instances", return_value=[inst]),
+            patch.object(bridge.transport, "uds_supported", return_value=False),
+            patch.object(bridge.registry, "_fetch_and_register_schema", return_value=0),
+        ):
             self.assertTrue(bridge.dispatch._try_reconnect())
 
         self.assertEqual(bridge.state._transport_mode, "tcp")
@@ -408,9 +441,11 @@ class TestTryReconnectTransportRouting(unittest.TestCase):
         import bridge_mcp_ghidra as bridge
 
         inst = self._instance()  # no url — TCP enrichment found nothing
-        with patch.object(bridge.discovery, "discover_instances", return_value=[inst]), \
-             patch.object(bridge.transport, "uds_supported", return_value=False), \
-             patch.object(bridge.registry, "_fetch_and_register_schema") as fetch:
+        with (
+            patch.object(bridge.discovery, "discover_instances", return_value=[inst]),
+            patch.object(bridge.transport, "uds_supported", return_value=False),
+            patch.object(bridge.registry, "_fetch_and_register_schema") as fetch,
+        ):
             self.assertFalse(bridge.dispatch._try_reconnect())
 
         fetch.assert_not_called()
@@ -428,9 +463,7 @@ class TestGetSocketDirCandidates(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if k not in ("XDG_RUNTIME_DIR",)}
         env["TMPDIR"] = "/custom/tmp"
         env["USER"] = "testuser"
-        with patch.dict(os.environ, env, clear=True), patch(
-            "os.getuid", return_value=9_999_999, create=True
-        ):
+        with patch.dict(os.environ, env, clear=True), patch("os.getuid", return_value=9_999_999, create=True):
             from bridge_mcp_ghidra import get_socket_dir_candidates
 
             # Use pathlib.Path equality, which normalizes separators across OSes.
@@ -485,14 +518,17 @@ class TestGetSocketDirCandidates(unittest.TestCase):
                 return iter([fake_hit])
             return orig_glob(self, pattern)
 
-        with patch.dict(os.environ, env, clear=True), \
-             patch.object(Path, "exists", fake_exists), \
-             patch.object(Path, "glob", fake_glob):
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(Path, "exists", fake_exists),
+            patch.object(Path, "glob", fake_glob),
+        ):
             from bridge_mcp_ghidra import get_socket_dir_candidates
 
             candidates = get_socket_dir_candidates()
             self.assertIn(
-                fake_hit, candidates,
+                fake_hit,
+                candidates,
                 f"macOS /var/folders glob hit must appear in candidates: {candidates}",
             )
             # And the POSIX /tmp fallback must still be there too.
@@ -527,14 +563,17 @@ class TestGetSocketDirCandidates(unittest.TestCase):
                 return iter([one_level_hit])
             return orig_glob(self, pattern)
 
-        with patch.dict(os.environ, env, clear=True), \
-             patch.object(Path, "exists", fake_exists), \
-             patch.object(Path, "glob", fake_glob):
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(Path, "exists", fake_exists),
+            patch.object(Path, "glob", fake_glob),
+        ):
             from bridge_mcp_ghidra import get_socket_dir_candidates
 
             candidates = get_socket_dir_candidates()
             self.assertNotIn(
-                one_level_hit, candidates,
+                one_level_hit,
+                candidates,
                 f"old one-level glob must not match: {candidates}",
             )
 
@@ -558,17 +597,20 @@ class TestGetSocketDirCandidates(unittest.TestCase):
                 return False
             return orig_exists(self)
 
-        with patch.object(os, "listdrives", create=True,
-                          return_value=["C:\\", "F:\\"]), \
-             patch.object(Path, "exists", fake_exists):
+        with (
+            patch.object(os, "listdrives", create=True, return_value=["C:\\", "F:\\"]),
+            patch.object(Path, "exists", fake_exists),
+        ):
             hits = transport._windows_drive_tmp_candidates("testuser")
 
         self.assertIn(
-            cross_drive_dir, hits,
+            cross_drive_dir,
+            hits,
             f"cross-drive socket dir missing: {hits}",
         )
         self.assertNotIn(
-            same_drive_dir, hits,
+            same_drive_dir,
+            hits,
             f"nonexistent drive-sweep dir must be excluded: {hits}",
         )
 
@@ -579,8 +621,7 @@ class TestGetSocketDirCandidates(unittest.TestCase):
         from bridge_mcp_ghidra import transport
 
         sweep_hit = Path("Q:\\") / "tmp" / "ghidra-mcp-testuser"
-        with patch.object(transport, "_windows_drive_tmp_candidates",
-                          return_value=[sweep_hit]) as sweep:
+        with patch.object(transport, "_windows_drive_tmp_candidates", return_value=[sweep_hit]) as sweep:
             candidates = transport.get_socket_dir_candidates()
         sweep.assert_called_once()
         self.assertIn(sweep_hit, candidates)
@@ -591,8 +632,7 @@ class TestGetSocketDirCandidates(unittest.TestCase):
         be consulted."""
         from bridge_mcp_ghidra import transport
 
-        with patch.object(transport, "_windows_drive_tmp_candidates",
-                          return_value=[]) as sweep:
+        with patch.object(transport, "_windows_drive_tmp_candidates", return_value=[]) as sweep:
             transport.get_socket_dir_candidates()
         sweep.assert_not_called()
 
@@ -619,14 +659,17 @@ class TestGetSocketDirCandidates(unittest.TestCase):
                 return iter([private_hit])
             return orig_glob(self, pattern)
 
-        with patch.dict(os.environ, env, clear=True), \
-             patch.object(Path, "exists", fake_exists), \
-             patch.object(Path, "glob", fake_glob):
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(Path, "exists", fake_exists),
+            patch.object(Path, "glob", fake_glob),
+        ):
             from bridge_mcp_ghidra import get_socket_dir_candidates
 
             candidates = get_socket_dir_candidates()
             self.assertIn(
-                private_hit, candidates,
+                private_hit,
+                candidates,
                 f"/private/var/folders hit must appear in candidates: {candidates}",
             )
 
@@ -661,17 +704,27 @@ class TestDiscoverInstancesMultiDir(unittest.TestCase):
             # the test doesn't actually try to connect. Pin uds_supported to
             # True so the UDS query path runs even on Windows CPython (which
             # lacks AF_UNIX and would otherwise take the TCP enrichment path).
-            with patch.object(
-                bridge.transport, "get_socket_dir_candidates",
-                return_value=[Path(d1), Path(d2)],
-            ), patch.object(
-                bridge.transport, "uds_supported", return_value=True,
-            ), patch.object(
-                bridge.transport, "uds_request",
-                return_value=("{}", 500),  # info query fails — that's fine
-            ), patch.object(
-                bridge.validation, "is_pid_alive",
-                side_effect=lambda p: p == pid_alive,
+            with (
+                patch.object(
+                    bridge.transport,
+                    "get_socket_dir_candidates",
+                    return_value=[Path(d1), Path(d2)],
+                ),
+                patch.object(
+                    bridge.transport,
+                    "uds_supported",
+                    return_value=True,
+                ),
+                patch.object(
+                    bridge.transport,
+                    "uds_request",
+                    return_value=("{}", 500),  # info query fails — that's fine
+                ),
+                patch.object(
+                    bridge.validation,
+                    "is_pid_alive",
+                    side_effect=lambda p: p == pid_alive,
+                ),
             ):
                 instances = discover_instances()
 
@@ -693,17 +746,27 @@ class TestDiscoverInstancesMultiDir(unittest.TestCase):
             from bridge_mcp_ghidra import discover_instances
             import bridge_mcp_ghidra as bridge
 
-            with patch.object(
-                bridge.transport, "get_socket_dir_candidates",
-                return_value=[Path(d), Path(d)],  # same dir twice
-            ), patch.object(
-                bridge.transport, "uds_supported", return_value=True,
-            ), patch.object(
-                bridge.transport, "uds_request",
-                return_value=("{}", 500),
-            ), patch.object(
-                bridge.validation, "is_pid_alive",
-                side_effect=lambda p: p == pid_alive,
+            with (
+                patch.object(
+                    bridge.transport,
+                    "get_socket_dir_candidates",
+                    return_value=[Path(d), Path(d)],  # same dir twice
+                ),
+                patch.object(
+                    bridge.transport,
+                    "uds_supported",
+                    return_value=True,
+                ),
+                patch.object(
+                    bridge.transport,
+                    "uds_request",
+                    return_value=("{}", 500),
+                ),
+                patch.object(
+                    bridge.validation,
+                    "is_pid_alive",
+                    side_effect=lambda p: p == pid_alive,
+                ),
             ):
                 instances = discover_instances()
 
@@ -732,18 +795,31 @@ class TestDiscoverInstancesWindowsTcpEnrichment(unittest.TestCase):
                     "project": "diablo2",
                 }
             }
-            with patch.object(
-                bridge.transport, "get_socket_dir_candidates",
-                return_value=[Path(d)],
-            ), patch.object(
-                bridge.transport, "uds_supported", return_value=False,
-            ), patch.object(
-                bridge.transport, "uds_request",
-            ) as uds_req, patch.object(
-                bridge.discovery, "_tcp_instances_by_pid", return_value=tcp_info,
-            ), patch.object(
-                bridge.validation, "is_pid_alive",
-                side_effect=lambda p: p == pid_alive,
+            with (
+                patch.object(
+                    bridge.transport,
+                    "get_socket_dir_candidates",
+                    return_value=[Path(d)],
+                ),
+                patch.object(
+                    bridge.transport,
+                    "uds_supported",
+                    return_value=False,
+                ),
+                patch.object(
+                    bridge.transport,
+                    "uds_request",
+                ) as uds_req,
+                patch.object(
+                    bridge.discovery,
+                    "_tcp_instances_by_pid",
+                    return_value=tcp_info,
+                ),
+                patch.object(
+                    bridge.validation,
+                    "is_pid_alive",
+                    side_effect=lambda p: p == pid_alive,
+                ),
             ):
                 instances = bridge.discover_instances()
 
@@ -763,19 +839,31 @@ class TestDiscoverInstancesWindowsTcpEnrichment(unittest.TestCase):
             pid_alive = os.getpid()
             (Path(d) / f"ghidra-{pid_alive}.sock").touch()
 
-            with patch.object(
-                bridge.transport, "get_socket_dir_candidates",
-                return_value=[Path(d)],
-            ), patch.object(
-                bridge.transport, "uds_supported", return_value=True,
-            ), patch.object(
-                bridge.transport, "uds_request",
-                return_value=(json.dumps({"project": "diablo2"}), 200),
-            ), patch.object(
-                bridge.discovery, "_tcp_instances_by_pid",
-            ) as tcp_scan, patch.object(
-                bridge.validation, "is_pid_alive",
-                side_effect=lambda p: p == pid_alive,
+            with (
+                patch.object(
+                    bridge.transport,
+                    "get_socket_dir_candidates",
+                    return_value=[Path(d)],
+                ),
+                patch.object(
+                    bridge.transport,
+                    "uds_supported",
+                    return_value=True,
+                ),
+                patch.object(
+                    bridge.transport,
+                    "uds_request",
+                    return_value=(json.dumps({"project": "diablo2"}), 200),
+                ),
+                patch.object(
+                    bridge.discovery,
+                    "_tcp_instances_by_pid",
+                ) as tcp_scan,
+                patch.object(
+                    bridge.validation,
+                    "is_pid_alive",
+                    side_effect=lambda p: p == pid_alive,
+                ),
             ):
                 instances = bridge.discover_instances()
 
@@ -793,16 +881,27 @@ class TestDiscoverInstancesWindowsTcpEnrichment(unittest.TestCase):
             pid_alive = os.getpid()
             (Path(d) / f"ghidra-{pid_alive}.sock").touch()
 
-            with patch.object(
-                bridge.transport, "get_socket_dir_candidates",
-                return_value=[Path(d)],
-            ), patch.object(
-                bridge.transport, "uds_supported", return_value=False,
-            ), patch.object(
-                bridge.discovery, "_tcp_instances_by_pid", return_value={},
-            ), patch.object(
-                bridge.validation, "is_pid_alive",
-                side_effect=lambda p: p == pid_alive,
+            with (
+                patch.object(
+                    bridge.transport,
+                    "get_socket_dir_candidates",
+                    return_value=[Path(d)],
+                ),
+                patch.object(
+                    bridge.transport,
+                    "uds_supported",
+                    return_value=False,
+                ),
+                patch.object(
+                    bridge.discovery,
+                    "_tcp_instances_by_pid",
+                    return_value={},
+                ),
+                patch.object(
+                    bridge.validation,
+                    "is_pid_alive",
+                    side_effect=lambda p: p == pid_alive,
+                ),
             ):
                 instances = bridge.discover_instances()
 
@@ -829,9 +928,12 @@ class TestAutoConnectMultiInstance(unittest.TestCase):
         # registry._fetch_and_register_schema(); it reads/writes state._*).
         # Patching the flat bridge.* re-exports would NOT intercept those, so
         # the test would pass vacuously regardless of the code under test.
-        with patch.object(bridge.discovery, "discover_instances", return_value=two), \
-             patch.object(bridge.registry, "_fetch_and_register_schema",
-                          side_effect=lambda *a, **kw: fetch_calls.append(1) or 0):
+        with (
+            patch.object(bridge.discovery, "discover_instances", return_value=two),
+            patch.object(
+                bridge.registry, "_fetch_and_register_schema", side_effect=lambda *a, **kw: fetch_calls.append(1) or 0
+            ),
+        ):
             # Reset connection state so the test is hermetic.
             bridge.state._active_socket = None
             bridge.state._active_tcp = None
@@ -839,9 +941,9 @@ class TestAutoConnectMultiInstance(unittest.TestCase):
             bridge._auto_connect()
 
         self.assertEqual(
-            fetch_calls, [],
-            "schema fetch was called — _auto_connect fell through to TCP "
-            "after the multi-UDS warning"
+            fetch_calls,
+            [],
+            "schema fetch was called — _auto_connect fell through to TCP " "after the multi-UDS warning",
         )
         self.assertEqual(bridge.state._transport_mode, "none")
         self.assertIsNone(bridge.state._active_tcp)
@@ -856,10 +958,12 @@ class TestDebuggerAttachAddressSync(unittest.TestCase):
     def test_uses_image_base_from_list_open_programs(self):
         import bridge_mcp_ghidra as bridge
 
-        programs_payload = json.dumps([
-            {"path": "/proj/Foo.exe", "name": "Foo.exe", "image_base": "0x400000"},
-            {"path": "/proj/Bar.dll", "name": "Bar.dll", "image_base": "0x10000000"},
-        ])
+        programs_payload = json.dumps(
+            [
+                {"path": "/proj/Foo.exe", "name": "Foo.exe", "image_base": "0x400000"},
+                {"path": "/proj/Bar.dll", "name": "Bar.dll", "image_base": "0x10000000"},
+            ]
+        )
         debugger_calls = []
 
         def fake_debugger_request(method, path, body=None, **kw):
@@ -870,14 +974,14 @@ class TestDebuggerAttachAddressSync(unittest.TestCase):
             if path == "/list_open_programs":
                 return programs_payload
             raise AssertionError(
-                f"unexpected GET {path} — auto-sync must not call "
-                "/get_metadata or any other endpoint"
+                f"unexpected GET {path} — auto-sync must not call " "/get_metadata or any other endpoint"
             )
 
-        with patch.object(bridge.debugger, "_debugger_request",
-                          side_effect=fake_debugger_request), \
-             patch.object(bridge.dispatch, "dispatch_get", side_effect=fake_dispatch_get), \
-             patch.object(bridge.state, "_transport_mode", "tcp"):
+        with (
+            patch.object(bridge.debugger, "_debugger_request", side_effect=fake_debugger_request),
+            patch.object(bridge.dispatch, "dispatch_get", side_effect=fake_dispatch_get),
+            patch.object(bridge.state, "_transport_mode", "tcp"),
+        ):
             bridge.debugger_attach("12345")
 
         sync = [c for c in debugger_calls if c[1] == "/debugger/sync_modules"]
@@ -885,6 +989,106 @@ class TestDebuggerAttachAddressSync(unittest.TestCase):
         bases = sync[0][2].get("ghidra_bases", {})
         self.assertEqual(bases.get("/proj/Foo.exe"), "0x400000")
         self.assertEqual(bases.get("/proj/Bar.dll"), "0x10000000")
+
+
+class TestDebuggerExpandedProxyTools(unittest.TestCase):
+    """Expanded debugger helpers must forward to the bounded HTTP routes."""
+
+    def test_continue_uses_bounded_event_pump(self):
+        import bridge_mcp_ghidra as bridge
+
+        with patch.object(
+            bridge.debugger,
+            "_debugger_request",
+            return_value='{"state":"stopped"}',
+        ) as request:
+            result = bridge.debugger_continue(2500)
+
+        self.assertEqual(json.loads(result)["state"], "stopped")
+        request.assert_called_once_with(
+            "POST",
+            "/debugger/go_wait",
+            {"timeout_ms": 2500},
+            timeout=30,
+        )
+
+    def test_process_discovery_forwards_name_query(self):
+        import bridge_mcp_ghidra as bridge
+
+        with patch.object(
+            bridge.debugger,
+            "_debugger_request",
+            return_value='{"processes":[]}',
+        ) as request:
+            bridge.debugger_find_processes("fixture.exe")
+
+        request.assert_called_once_with(
+            "GET",
+            "/debugger/processes",
+            query={"name": "fixture.exe"},
+        )
+
+    def test_runtime_translation_forwards_address(self):
+        import bridge_mcp_ghidra as bridge
+
+        with patch.object(
+            bridge.debugger,
+            "_debugger_request",
+            return_value='{"mapped":true}',
+        ) as request:
+            bridge.debugger_runtime_to_static("0x140001000")
+
+        request.assert_called_once_with(
+            "GET",
+            "/debugger/to_ghidra",
+            query={"address": "0x140001000"},
+        )
+
+    def test_capture_stop_forwards_bounded_sizes(self):
+        import bridge_mcp_ghidra as bridge
+
+        with patch.object(
+            bridge.debugger,
+            "_debugger_request",
+            return_value='{"atomic":false}',
+        ) as request:
+            bridge.debugger_capture_stop(
+                memory_bytes=32,
+                stack_depth=4,
+                last_hits=3,
+            )
+
+        request.assert_called_once_with(
+            "GET",
+            "/debugger/capture_stop",
+            query={
+                "memory_bytes": "32",
+                "stack_depth": "4",
+                "last_hits": "3",
+            },
+        )
+
+    def test_runtime_breakpoint_uses_explicit_runtime_field(self):
+        import bridge_mcp_ghidra as bridge
+
+        with patch.object(
+            bridge.debugger,
+            "_debugger_request",
+            return_value='{"id":1}',
+        ) as request:
+            bridge.debugger_set_breakpoint(runtime_address="0x140001000")
+
+        request.assert_called_once_with(
+            "POST",
+            "/debugger/breakpoint",
+            {
+                "ghidra_address": "",
+                "runtime_address": "0x140001000",
+                "module": "",
+                "type": "software",
+                "oneshot": False,
+            },
+        )
 
 
 class TestIsPidAlive(unittest.TestCase):
@@ -972,6 +1176,27 @@ class TestGetTimeout(unittest.TestCase):
         }
         timeout = get_timeout("/batch_set_comments", payload)
         self.assertGreater(timeout, 120)
+
+    def test_native_debugger_detach_allows_both_ghidra_settle_windows(self):
+        from bridge_mcp_ghidra import get_timeout
+
+        self.assertEqual(get_timeout("/debugger/detach"), 135)
+
+    def test_native_debugger_attach_outlives_requested_server_deadline(self):
+        from bridge_mcp_ghidra import get_timeout
+
+        self.assertEqual(
+            get_timeout("/debugger/attach", {"timeout_seconds": 60}),
+            105,
+        )
+        self.assertEqual(
+            get_timeout("/debugger/attach", {"timeout_seconds": 120}),
+            165,
+        )
+        self.assertEqual(
+            get_timeout("/debugger/attach", {"timeout_seconds": "invalid"}),
+            105,
+        )
 
 
 class TestBuildToolFunction(unittest.TestCase):
@@ -1189,11 +1414,7 @@ class TestToolNameSanitization(unittest.TestCase):
         import bridge_mcp_ghidra as bridge
 
         pattern = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
-        invalid = [
-            name
-            for name in bridge.mcp._tool_manager._tools
-            if not pattern.fullmatch(name)
-        ]
+        invalid = [name for name in bridge.mcp._tool_manager._tools if not pattern.fullmatch(name)]
         self.assertEqual(invalid, [])
 
     def test_registered_dynamic_tool_names_are_valid(self):
@@ -1213,11 +1434,7 @@ class TestToolNameSanitization(unittest.TestCase):
         bridge.register_tools_from_schema(schema, groups=None)
         pattern = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
         try:
-            invalid = [
-                name
-                for name in bridge.mcp._tool_manager._tools
-                if not pattern.fullmatch(name)
-            ]
+            invalid = [name for name in bridge.mcp._tool_manager._tools if not pattern.fullmatch(name)]
             self.assertEqual(invalid, [])
             self.assertIn("server_status", bridge.mcp._tool_manager._tools)
             # /check/tools collides with the static management tool check_tools
@@ -1364,6 +1581,142 @@ class TestDispatchErrors(unittest.TestCase):
             bridge.state._transport_mode = old
 
 
+class TestDispatchPostSafety(unittest.TestCase):
+    """Non-idempotent POSTs must never replay after an ambiguous failure."""
+
+    def setUp(self):
+        import bridge_mcp_ghidra as bridge
+
+        self.bridge = bridge
+        self.old_state = (
+            bridge.state._active_socket,
+            bridge.state._active_tcp,
+            bridge.state._transport_mode,
+            bridge.state._connected_project,
+        )
+        bridge.state._active_socket = None
+        bridge.state._active_tcp = "http://127.0.0.1:8089"
+        bridge.state._transport_mode = "tcp"
+        bridge.state._connected_project = "qualification"
+
+    def tearDown(self):
+        (
+            self.bridge.state._active_socket,
+            self.bridge.state._active_tcp,
+            self.bridge.state._transport_mode,
+            self.bridge.state._connected_project,
+        ) = self.old_state
+
+    def test_timeout_returns_outcome_unknown_without_replay(self):
+        with (
+            patch.object(
+                self.bridge.transport,
+                "do_request",
+                side_effect=TimeoutError("read timed out"),
+            ) as request,
+            patch.object(self.bridge.dispatch, "_try_reconnect") as reconnect,
+        ):
+            result = json.loads(self.bridge.dispatch_post("/rename_function", {}))
+
+        self.assertIn("OUTCOME_UNKNOWN", result["error"])
+        self.assertTrue(result["outcome_unknown"])
+        self.assertFalse(result["retry_safe"])
+        self.assertEqual(result["endpoint"], "/rename_function")
+        request.assert_called_once()
+        reconnect.assert_not_called()
+
+    def test_connection_drop_returns_outcome_unknown_without_replay(self):
+        with (
+            patch.object(
+                self.bridge.transport,
+                "do_request",
+                side_effect=ConnectionResetError("connection dropped"),
+            ) as request,
+            patch.object(self.bridge.dispatch, "_try_reconnect") as reconnect,
+        ):
+            result = json.loads(self.bridge.dispatch_post("/rename_function", {}))
+
+        self.assertIn("OUTCOME_UNKNOWN", result["error"])
+        self.assertTrue(result["outcome_unknown"])
+        self.assertFalse(result["retry_safe"])
+        self.assertEqual(result["endpoint"], "/rename_function")
+        request.assert_called_once()
+        reconnect.assert_not_called()
+
+    def test_only_transport_proven_pre_send_failure_is_retried(self):
+        not_sent = self.bridge.transport.RequestNotSentError("connection refused")
+        with (
+            patch.object(
+                self.bridge.transport,
+                "do_request",
+                side_effect=[not_sent, ("ok", 200)],
+            ) as request,
+            patch.object(self.bridge.dispatch, "_try_reconnect", return_value=True) as reconnect,
+        ):
+            result = self.bridge.dispatch_post("/rename_function", {})
+
+        self.assertEqual(result, "ok")
+        self.assertEqual(request.call_count, 2)
+        reconnect.assert_called_once()
+
+    def test_final_pre_send_failure_is_explicitly_retry_safe(self):
+        not_sent = self.bridge.transport.RequestNotSentError(
+            "connection refused"
+        )
+        with (
+            patch.object(
+                self.bridge.transport,
+                "do_request",
+                side_effect=not_sent,
+            ) as request,
+            patch.object(
+                self.bridge.dispatch,
+                "_try_reconnect",
+                return_value=False,
+            ) as reconnect,
+        ):
+            result = json.loads(
+                self.bridge.dispatch_post("/rename_function", {})
+            )
+
+        self.assertFalse(result["outcome_unknown"])
+        self.assertTrue(result["retry_safe"])
+        self.assertEqual(result["endpoint"], "/rename_function")
+        request.assert_called_once()
+        reconnect.assert_called_once()
+
+    def test_http_5xx_is_outcome_unknown_without_replay(self):
+        with patch.object(
+            self.bridge.transport,
+            "do_request",
+            return_value=("server failed after dispatch", 500),
+        ) as request:
+            result = json.loads(
+                self.bridge.dispatch_post("/rename_function", {})
+            )
+
+        self.assertIn("HTTP 500", result["error"])
+        self.assertTrue(result["outcome_unknown"])
+        self.assertFalse(result["retry_safe"])
+        self.assertEqual(result["endpoint"], "/rename_function")
+        request.assert_called_once()
+
+    def test_debugger_endpoint_timeouts_propagate_to_transport(self):
+        with patch.object(
+            self.bridge.transport, "do_request", return_value=("ok", 200)
+        ) as request:
+            self.assertEqual(
+                self.bridge.dispatch_post(
+                    "/debugger/attach", {"timeout_seconds": 60}
+                ),
+                "ok",
+            )
+            self.assertEqual(self.bridge.dispatch_post("/debugger/detach", {}), "ok")
+
+        self.assertEqual(request.call_args_list[0].kwargs["timeout"], 105)
+        self.assertEqual(request.call_args_list[1].kwargs["timeout"], 135)
+
+
 class TestUnixHTTPConnection(unittest.TestCase):
     """Test UnixHTTPConnection class."""
 
@@ -1375,70 +1728,130 @@ class TestUnixHTTPConnection(unittest.TestCase):
         self.assertEqual(conn.timeout, 10)
 
 
+class TestTransportOutcomeClassification(unittest.TestCase):
+    """Only an explicit connect-phase failure can be safely replayed."""
+
+    def test_connect_failure_is_marked_not_sent(self):
+        from bridge_mcp_ghidra import transport
+
+        class FailingConnect:
+            def connect(self):
+                raise TimeoutError("connect timed out")
+
+            def close(self):
+                pass
+
+        with self.assertRaises(transport.RequestNotSentError):
+            transport._request_over_connection(
+                FailingConnect(), "POST", "/rename_function", b"{}", {}
+            )
+
+    def test_send_or_response_failure_is_marked_outcome_unknown(self):
+        from bridge_mcp_ghidra import transport
+
+        class FailingSend:
+            def connect(self):
+                pass
+
+            def request(self, *_args, **_kwargs):
+                raise TimeoutError("write timed out")
+
+            def close(self):
+                pass
+
+        with self.assertRaises(transport.RequestOutcomeUnknownError):
+            transport._request_over_connection(
+                FailingSend(), "POST", "/rename_function", b"{}", {}
+            )
+
+
 class TestDebuggerEnabled(unittest.TestCase):
     """_debugger_enabled gates the WinDbg debugger proxy tools.
 
     The standalone debugger server (debugger/server.py) wraps dbgeng and only
-    runs on Windows, so a *local* debugger URL can never serve on a non-Windows
-    host. Registration is gated accordingly to keep the tool list uncluttered.
+    runs on Windows. Registration is gated on both platform and a successful
+    authenticated status probe so unavailable tools are never advertised.
     """
 
     def test_disabled_on_non_windows_with_local_url(self):
         from bridge_mcp_ghidra import _debugger_enabled
 
-        self.assertFalse(
-            _debugger_enabled(url="http://127.0.0.1:8099", platform="linux", override=None)
-        )
+        self.assertFalse(_debugger_enabled(url="http://127.0.0.1:8099", platform="linux", override=None))
 
     def test_disabled_on_non_windows_with_localhost_name(self):
         from bridge_mcp_ghidra import _debugger_enabled
 
-        self.assertFalse(
-            _debugger_enabled(url="http://localhost:8099", platform="darwin", override=None)
-        )
+        self.assertFalse(_debugger_enabled(url="http://localhost:8099", platform="darwin", override=None))
 
     def test_disabled_on_non_windows_with_ipv6_loopback(self):
         from bridge_mcp_ghidra import _debugger_enabled
 
+        self.assertFalse(_debugger_enabled(url="http://[::1]:8099", platform="linux", override=None))
+
+    def test_disabled_on_non_windows_with_remote_host(self):
+        """The proxy enforces loopback, so remote registration must stay off."""
+        from bridge_mcp_ghidra import _debugger_enabled
+
+        self.assertFalse(_debugger_enabled(url="http://winbox.lan:8099", platform="linux", override=None))
+
+    def test_enabled_on_windows_when_explicitly_opted_in_and_probe_succeeds(self):
+        from bridge_mcp_ghidra import _debugger_enabled
+
+        self.assertTrue(
+            _debugger_enabled(
+                url="http://127.0.0.1:8099",
+                platform="win32",
+                override="1",
+                auth_token="secret",
+                probe=lambda url, token: (url == "http://127.0.0.1:8099" and token == "secret"),
+            )
+        )
+
+    def test_disabled_on_windows_when_status_probe_fails(self):
+        from bridge_mcp_ghidra import _debugger_enabled
+
         self.assertFalse(
-            _debugger_enabled(url="http://[::1]:8099", platform="linux", override=None)
-        )
-
-    def test_enabled_on_non_windows_with_remote_host(self):
-        """A remote Windows host running the server is reachable from Linux."""
-        from bridge_mcp_ghidra import _debugger_enabled
-
-        self.assertTrue(
-            _debugger_enabled(url="http://winbox.lan:8099", platform="linux", override=None)
-        )
-
-    def test_enabled_on_windows_with_local_url(self):
-        from bridge_mcp_ghidra import _debugger_enabled
-
-        self.assertTrue(
-            _debugger_enabled(url="http://127.0.0.1:8099", platform="win32", override=None)
+            _debugger_enabled(
+                url="http://127.0.0.1:8099",
+                platform="win32",
+                override="1",
+                probe=lambda _url, _token: False,
+            )
         )
 
     def test_override_forces_off_even_on_windows(self):
         from bridge_mcp_ghidra import _debugger_enabled
 
-        self.assertFalse(
-            _debugger_enabled(url="http://127.0.0.1:8099", platform="win32", override="0")
-        )
+        self.assertFalse(_debugger_enabled(url="http://127.0.0.1:8099", platform="win32", override="0"))
 
-    def test_override_forces_on_even_on_linux_local(self):
+    def test_opt_in_cannot_bypass_windows_requirement(self):
         from bridge_mcp_ghidra import _debugger_enabled
 
-        self.assertTrue(
-            _debugger_enabled(url="http://127.0.0.1:8099", platform="linux", override="1")
-        )
+        self.assertFalse(_debugger_enabled(url="http://127.0.0.1:8099", platform="linux", override="1"))
 
-    def test_blank_override_is_ignored(self):
-        """An empty string (e.g. unset-but-present env) falls back to auto-detect."""
+    def test_blank_override_keeps_fallback_disabled(self):
         from bridge_mcp_ghidra import _debugger_enabled
 
         self.assertFalse(
-            _debugger_enabled(url="http://127.0.0.1:8099", platform="linux", override="")
+            _debugger_enabled(
+                url="http://127.0.0.1:8099",
+                platform="win32",
+                override="",
+                probe=lambda _url, _token: True,
+            )
+        )
+
+    def test_missing_auth_token_keeps_fallback_disabled(self):
+        from bridge_mcp_ghidra import _debugger_enabled
+
+        self.assertFalse(
+            _debugger_enabled(
+                url="http://127.0.0.1:8099",
+                platform="win32",
+                override="1",
+                auth_token="",
+                probe=lambda _url, _token: True,
+            )
         )
 
 
@@ -1454,34 +1867,27 @@ class TestDebuggerToolRegistration(unittest.TestCase):
     def test_all_static_names_superset_of_active(self):
         import bridge_mcp_ghidra as bridge
 
-        self.assertTrue(
-            bridge.DEBUGGER_TOOL_NAMES.issubset(bridge._ALL_STATIC_TOOL_NAMES)
-        )
-        self.assertTrue(
-            bridge.STATIC_TOOL_NAMES.issubset(bridge._ALL_STATIC_TOOL_NAMES)
-        )
+        self.assertTrue(bridge.DEBUGGER_TOOL_NAMES.issubset(bridge._ALL_STATIC_TOOL_NAMES))
+        self.assertTrue(bridge.STATIC_TOOL_NAMES.issubset(bridge._ALL_STATIC_TOOL_NAMES))
+        self.assertIn("windbg_attach", bridge.DEBUGGER_TOOL_NAMES)
+        self.assertNotIn("debugger_attach", bridge.DEBUGGER_TOOL_NAMES)
 
-    @unittest.skipIf(sys.platform.startswith("win"), "proxies active on Windows")
     def test_inactive_proxy_frees_clean_name_for_trace_rmi_tool(self):
         """With the WinDbg proxies inactive (non-Windows local), Ghidra's own
         TraceRmi /debugger/status (System B) gets the clean name, not _2."""
         import bridge_mcp_ghidra as bridge
 
-        schema = bridge._parse_schema(
-            {"tools": [{"path": "/debugger/status", "method": "GET", "params": []}]}
-        )
+        schema = bridge._parse_schema({"tools": [{"path": "/debugger/status", "method": "GET", "params": []}]})
         self.assertEqual(schema[0]["name"], "debugger_status")
         self.assertFalse(schema[0]["name_collided"])
 
-    @unittest.skipIf(sys.platform.startswith("win"), "debugger tools active on Windows")
-    def test_debugger_tools_not_registered_on_non_windows(self):
+    def test_fallback_tools_not_registered_without_explicit_opt_in(self):
         import bridge_mcp_ghidra as bridge
 
-        self.assertNotIn("debugger_attach", bridge.mcp._tool_manager._tools)
-        self.assertNotIn("debugger_attach", bridge.STATIC_TOOL_NAMES)
+        self.assertNotIn("windbg_attach", bridge.mcp._tool_manager._tools)
+        self.assertNotIn("windbg_attach", bridge.STATIC_TOOL_NAMES)
 
-    @unittest.skipIf(sys.platform.startswith("win"), "debugger tools active on Windows")
-    def test_management_tools_still_registered_on_non_windows(self):
+    def test_management_tools_still_registered_with_fallback_inactive(self):
         import bridge_mcp_ghidra as bridge
 
         self.assertIn("list_instances", bridge.mcp._tool_manager._tools)

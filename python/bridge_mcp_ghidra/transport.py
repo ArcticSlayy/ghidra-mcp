@@ -12,12 +12,56 @@ from pathlib import Path
 from urllib.parse import urlencode, urlparse
 
 from . import state
+from . import isolation
 from .config import AUTH_TOKEN, logger
 
 
 def _auth_headers() -> dict[str, str]:
     """Authorization header for the Ghidra server, when ``AUTH_TOKEN`` is set."""
     return {"Authorization": f"Bearer {AUTH_TOKEN}"} if AUTH_TOKEN else {}
+
+
+class RequestNotSentError(ConnectionError):
+    """The transport failed while connecting, before an HTTP request was sent."""
+
+
+class RequestOutcomeUnknownError(ConnectionError):
+    """The request may have reached Ghidra but no complete response arrived."""
+
+
+def _request_over_connection(
+    conn: http.client.HTTPConnection,
+    method: str,
+    path: str,
+    body: bytes | None,
+    headers: dict[str, str],
+) -> tuple[str, int]:
+    """Execute one request while preserving whether an automatic replay is safe.
+
+    ``HTTPConnection.request`` normally opens its socket lazily, which makes a
+    raw transport exception ambiguous to callers. Connect first so only a
+    failure from the connection phase is marked ``RequestNotSentError``. Once
+    connected, any failure during request submission or response handling is
+    outcome-unknown for non-idempotent callers.
+    """
+    try:
+        conn.connect()
+    except Exception as exc:
+        conn.close()
+        raise RequestNotSentError(
+            f"Could not connect for {method} {path}: {exc}"
+        ) from exc
+
+    try:
+        conn.request(method, path, body=body, headers=headers)
+        response = conn.getresponse()
+        return response.read().decode("utf-8"), response.status
+    except Exception as exc:
+        raise RequestOutcomeUnknownError(
+            f"No complete response for {method} {path}: {exc}"
+        ) from exc
+    finally:
+        conn.close()
 
 
 # ==========================================================================
@@ -178,6 +222,10 @@ def uds_request(
     timeout: int = 30,
 ) -> tuple[str, int]:
     """Make an HTTP request over a Unix domain socket. Returns (body, status)."""
+    if isolation.strict_url_enabled():
+        raise ConnectionError(
+            "UDS transport is disabled by strict single-URL mode"
+        )
     conn = UnixHTTPConnection(socket_path, timeout=timeout)
     path = endpoint if endpoint.startswith("/") else f"/{endpoint}"
     if params:
@@ -191,16 +239,7 @@ def uds_request(
     if body:
         headers["Content-Length"] = str(len(body))
 
-    try:
-        conn.request(method, path, body=body, headers=headers)
-        response = conn.getresponse()
-        result = response.read().decode("utf-8")
-        status = response.status
-        conn.close()
-        return result, status
-    except Exception:
-        conn.close()
-        raise
+    return _request_over_connection(conn, method, path, body, headers)
 
 
 # ==========================================================================
@@ -217,6 +256,13 @@ def tcp_request(
     timeout: int = 30,
 ) -> tuple[str, int]:
     """Make an HTTP request over TCP. Returns (body, status)."""
+    if isolation.strict_url_enabled():
+        required = isolation.strict_server_url()
+        if base_url.rstrip("/") != required:
+            raise ConnectionError(
+                "TCP request refused outside the strict Ghidra URL"
+            )
+        base_url = required
     parsed = urlparse(base_url)
     conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=timeout)
 
@@ -232,16 +278,7 @@ def tcp_request(
     if body:
         headers["Content-Length"] = str(len(body))
 
-    try:
-        conn.request(method, path, body=body, headers=headers)
-        response = conn.getresponse()
-        result = response.read().decode("utf-8")
-        status = response.status
-        conn.close()
-        return result, status
-    except Exception:
-        conn.close()
-        raise
+    return _request_over_connection(conn, method, path, body, headers)
 
 
 # ==========================================================================
@@ -261,6 +298,18 @@ def do_request(
     All requests are serialized via _ghidra_lock to prevent concurrent
     responses from corrupting JSON-RPC framing on stdio (GitHub #91).
     """
+    if isolation.strict_url_enabled():
+        required = isolation.strict_server_url()
+        if (
+            state._transport_mode != "tcp"
+            or state._active_socket is not None
+            or state._active_tcp is None
+            or state._active_tcp.rstrip("/") != required
+        ):
+            raise ConnectionError(
+                "Active transport violates strict single-URL mode"
+            )
+
     with state._ghidra_lock:
         if state._transport_mode == "uds" and state._active_socket:
             return uds_request(

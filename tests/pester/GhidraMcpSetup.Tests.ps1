@@ -28,7 +28,8 @@ BeforeAll {
         'Ghidra\Framework\Emulation\lib\Emulation.jar',
         'Ghidra\Features\PDB\lib\PDB.jar',
         'Ghidra\Features\FunctionID\lib\FunctionID.jar',
-        'Ghidra\Framework\Help\lib\Help.jar'
+        'Ghidra\Framework\Help\lib\Help.jar',
+        'Ghidra\Framework\Help\lib\javahelp-2.0.05.jar'
     )
 
     function New-FakeGhidraLayout {

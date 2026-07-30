@@ -5,11 +5,13 @@ import json
 import sys
 
 from . import dispatch
+from . import isolation
 from . import state
 from . import transport
 from .config import STATIC_TOOL_NAMES, _ALL_STATIC_TOOL_NAMES, logger
 from .schema import _TYPE_MAP, _normalize_tool_def_names, _parse_schema
 from .server import Context, mcp
+from .tool_annotations import dynamic_tool_annotations
 from .validation import sanitize_address, validate_tool_name
 
 # Fail fast at import time if any static tool name is not CAPI-safe. Validates
@@ -17,6 +19,200 @@ from .validation import sanitize_address, validate_tool_name
 # ones active on this platform.
 for _static_tool_name in _ALL_STATIC_TOOL_NAMES:
     validate_tool_name(_static_tool_name)
+
+
+# Strict qualification treats the native TraceRMI debugger as one contract,
+# rather than a best-effort category.  Keep this shipped expectation explicit:
+# tests compare it with the generated endpoint catalog and Java annotations.
+# The tuple is (HTTP path, method, MCP-visible tool name).
+STRICT_NATIVE_DEBUGGER_TOOLS = frozenset(
+    {
+        ("/debugger/attach", "POST", "debugger_attach"),
+        ("/debugger/capabilities", "GET", "debugger_capabilities"),
+        ("/debugger/detach", "POST", "debugger_detach"),
+        ("/debugger/dynamic_to_static", "GET", "debugger_dynamic_to_static"),
+        ("/debugger/interrupt", "POST", "debugger_interrupt"),
+        ("/debugger/launch_offers", "GET", "debugger_launch_offers"),
+        ("/debugger/list_breakpoints", "GET", "debugger_list_breakpoints"),
+        ("/debugger/modules", "GET", "debugger_modules"),
+        ("/debugger/processes", "GET", "debugger_processes"),
+        ("/debugger/read_memory", "GET", "debugger_read_memory"),
+        ("/debugger/registers", "GET", "debugger_registers"),
+        ("/debugger/remove_breakpoint", "POST", "debugger_remove_breakpoint"),
+        ("/debugger/resume", "POST", "debugger_resume"),
+        ("/debugger/set_breakpoint", "POST", "debugger_set_breakpoint"),
+        ("/debugger/stack_trace", "GET", "debugger_stack_trace"),
+        ("/debugger/static_to_dynamic", "GET", "debugger_static_to_dynamic"),
+        ("/debugger/status", "GET", "debugger_status"),
+        ("/debugger/step_into", "POST", "debugger_step_into"),
+        ("/debugger/step_out", "POST", "debugger_step_out"),
+        ("/debugger/step_over", "POST", "debugger_step_over"),
+        ("/debugger/threads", "GET", "debugger_threads"),
+        ("/debugger/traces", "GET", "debugger_traces"),
+    }
+)
+_STRICT_DEBUGGER_BY_ENDPOINT = {
+    endpoint: (method, name)
+    for endpoint, method, name in STRICT_NATIVE_DEBUGGER_TOOLS
+}
+
+# These endpoints manage the bridge or its shared Ghidra-server infrastructure,
+# rather than the single qualified debugger target.  They must never be
+# advertised from a strict schema, even if an upstream server exposes them.
+STRICT_SCHEMA_DENYLIST = frozenset(
+    {
+        "/exit_ghidra",
+        "/mcp/schema",
+        "/open_project",
+        "/server/status",
+        "/server/authenticate",
+        "/server/admin/set_permissions",
+        "/server/admin/terminate_all_checkouts",
+        "/server/admin/terminate_checkout",
+        "/server/admin/users",
+        "/server/checkouts",
+        "/server/connect",
+        "/server/disconnect",
+        "/server/repositories",
+        "/server/repository/create",
+        "/server/repository/file",
+        "/server/repository/files",
+        "/server/version_control/add",
+        "/server/version_control/checkin",
+        "/server/version_control/checkout",
+        "/server/version_control/undo_checkout",
+        "/server/version_history",
+    }
+)
+
+# These GUI convenience routes have no exact program selector in their
+# published schema.  Hide them whenever strict program routing is enabled so
+# they cannot fall back to mutable CodeBrowser state.  Filtering before name
+# normalization also keeps them out of the lazy-registration catalog while
+# preserving ordinary, non-strict OpenCode behavior.
+STRICT_PROGRAM_SELECTOR_EXCLUDED_ENDPOINTS = frozenset(
+    {
+        "/tool/goto_address",
+        "/tool/launch_codebrowser",
+    }
+)
+
+# These two legacy GUI handlers are registered directly, outside
+# AnnotationScanner's rollback wrapper. Advertising the bridge's synthetic
+# dry_run flag would falsely imply transaction rollback, so omit it until the
+# direct routes implement a real preview transaction.
+SYNTHETIC_DRY_RUN_UNSUPPORTED_ENDPOINTS = frozenset(
+    {
+        "/batch_apply_documentation",
+        "/batch_set_variable_types",
+    }
+)
+
+
+class DebuggerCatalogQualificationError(RuntimeError):
+    """Strict mode received an incomplete or ambiguous native debugger catalog."""
+
+
+def _strict_debugger_catalog_errors(schema: list[dict]) -> list[str]:
+    """Return strict-mode contract violations without mutating the tool manager."""
+    errors: list[str] = []
+    actual: list[tuple[str, str, str]] = []
+
+    for tool_def in schema:
+        endpoint = tool_def.get("endpoint")
+        if endpoint in STRICT_SCHEMA_DENYLIST:
+            errors.append(f"STRICT_UNSAFE_SCHEMA_ENDPOINT: {endpoint}")
+
+        category = tool_def.get("category")
+        is_debugger = category == "debugger" or (
+            isinstance(endpoint, str) and endpoint.startswith("/debugger/")
+        )
+        if not is_debugger:
+            continue
+
+        if not isinstance(endpoint, str):
+            errors.append("DEBUGGER_MALFORMED_ENDPOINT: endpoint is not a string")
+            continue
+
+        method = str(tool_def.get("http_method", "GET")).upper()
+        name = tool_def.get("name")
+        if not isinstance(name, str):
+            errors.append(
+                f"DEBUGGER_MALFORMED_TOOL: {endpoint} has no string tool name"
+            )
+            continue
+
+        actual.append((endpoint, method, name))
+        expected = _STRICT_DEBUGGER_BY_ENDPOINT.get(endpoint)
+        if expected is None:
+            errors.append(f"DEBUGGER_UNEXPECTED_ENDPOINT: {method} {endpoint}")
+            continue
+
+        expected_method, expected_name = expected
+        if category != "debugger":
+            errors.append(
+                f"DEBUGGER_CATEGORY_MISMATCH: {endpoint} is {category!r}, expected 'debugger'"
+            )
+        if method != expected_method:
+            errors.append(
+                f"DEBUGGER_METHOD_MISMATCH: {endpoint} is {method}, expected {expected_method}"
+            )
+        if (
+            name != expected_name
+            or tool_def.get("sanitized_name") != expected_name
+            or tool_def.get("name_collided")
+        ):
+            errors.append(
+                "DEBUGGER_NAME_COLLISION_OR_MISMATCH: "
+                f"{endpoint} exposed as {name!r}, expected {expected_name!r}"
+            )
+
+    actual_set = set(actual)
+    missing = STRICT_NATIVE_DEBUGGER_TOOLS - actual_set
+    unexpected = actual_set - STRICT_NATIVE_DEBUGGER_TOOLS
+    if missing:
+        errors.append(
+            "DEBUGGER_MISSING_ENDPOINTS: "
+            + ", ".join(
+                f"{method} {endpoint} ({name})"
+                for endpoint, method, name in sorted(missing)
+            )
+        )
+    if unexpected:
+        errors.append(
+            "DEBUGGER_UNEXPECTED_TOOLS: "
+            + ", ".join(
+                f"{method} {endpoint} ({name})"
+                for endpoint, method, name in sorted(unexpected)
+            )
+        )
+    return errors
+
+
+def _require_strict_debugger_catalog(schema: list[dict]) -> None:
+    """Fail before registration unless strict mode has the complete native set."""
+    if not isolation.strict_url_enabled():
+        return
+    errors = _strict_debugger_catalog_errors(schema)
+    if errors:
+        raise DebuggerCatalogQualificationError(
+            "DEBUGGER_CATALOG_QUALIFICATION_FAILED: " + "; ".join(errors)
+        )
+
+
+def _clear_dynamic_tools() -> None:
+    """Remove all dynamically registered tools and reset their visible state."""
+    for name in list(state._dynamic_tool_names):
+        try:
+            mcp._tool_manager._tools.pop(name, None)
+        except Exception as e:
+            # Reaches into FastMCP internals; if its private structure changes this
+            # would silently leak tools across reloads. Log so the breakage is visible.
+            logger.warning(
+                "Failed to unregister dynamic tool %r via mcp._tool_manager._tools "
+                "(FastMCP internals may have changed): %s", name, e)
+    state._dynamic_tool_names.clear()
+    state._loaded_groups.clear()
 
 
 def _build_tool_function(endpoint: str, http_method: str, params_schema: dict):
@@ -38,7 +234,11 @@ def _build_tool_function(endpoint: str, http_method: str, params_schema: dict):
     ]
     is_post = http_method.upper() == "POST"
     has_schema_dry_run = "dry_run" in properties
-    use_synthetic_dry_run = is_post and not has_schema_dry_run
+    use_synthetic_dry_run = (
+        is_post
+        and not has_schema_dry_run
+        and endpoint not in SYNTHETIC_DRY_RUN_UNSUPPORTED_ENDPOINTS
+    )
 
     def is_truthy(value) -> bool:
         if isinstance(value, str):
@@ -161,7 +361,11 @@ def _register_tool_def(tool_def: dict) -> bool:
     handler.__name__ = name
     handler.__doc__ = description
 
-    mcp.tool(name=name, description=description)(handler)
+    mcp.tool(
+        name=name,
+        description=description,
+        annotations=dynamic_tool_annotations(tool_def),
+    )(handler)
     state._dynamic_tool_names.append(name)
     return True
 
@@ -191,24 +395,42 @@ def register_tools_from_schema(
 
     Returns: count of registered tools.
     """
-    # Remove previously registered dynamic tools
-    for name in state._dynamic_tool_names:
-        try:
-            mcp._tool_manager._tools.pop(name, None)
-        except Exception as e:
-            # Reaches into FastMCP internals; if its private structure changes this
-            # would silently leak tools across reloads. Log so the breakage is visible.
-            logger.warning(
-                "Failed to unregister dynamic tool %r via mcp._tool_manager._tools "
-                "(FastMCP internals may have changed): %s", name, e)
-    state._dynamic_tool_names.clear()
-    state._loaded_groups.clear()
+    effective_schema = schema
+    if state._require_selectors:
+        effective_schema = [
+            tool_def
+            for tool_def in schema
+            if tool_def.get("endpoint")
+            not in STRICT_PROGRAM_SELECTOR_EXCLUDED_ENDPOINTS
+        ]
 
-    # Store full schema for lazy loading
-    state._full_schema = _normalize_tool_def_names(schema)
+    try:
+        normalized_schema = _normalize_tool_def_names(effective_schema)
+    except Exception as exc:
+        if isolation.strict_url_enabled():
+            raise DebuggerCatalogQualificationError(
+                "DEBUGGER_CATALOG_QUALIFICATION_FAILED: "
+                f"DEBUGGER_SCHEMA_NORMALIZATION_FAILED: {exc}"
+            ) from exc
+        raise
+
+    # Validate before removing the previously working catalog, so a malformed
+    # strict schema cannot leave a partial replacement behind.
+    _require_strict_debugger_catalog(normalized_schema)
+
+    # Strict qualification must expose the complete native debugger contract
+    # even when the caller otherwise requested lazy/default groups.
+    if isolation.strict_url_enabled() and groups is not None:
+        groups = set(groups) | {"debugger"}
+
+    _clear_dynamic_tools()
+
+    # Store full schema for lazy loading.
+    state._full_schema = normalized_schema
 
     count = 0
     failures: list[str] = []
+    debugger_failures: list[str] = []
     for tool_def in state._full_schema:
         category = tool_def.get("category", "unknown")
         if groups is not None and category not in groups:
@@ -219,7 +441,22 @@ def register_tools_from_schema(
                 count += 1
         except Exception as e:
             name = tool_def.get("name", "<unnamed>")
-            failures.append(f"{name}: {e}")
+            failure = f"{name}: {e}"
+            failures.append(failure)
+            if category == "debugger":
+                debugger_failures.append(failure)
+
+    if isolation.strict_url_enabled() and debugger_failures:
+        # FastMCP can reject a tool after earlier definitions have registered.
+        # Roll back the whole dynamic catalog rather than advertise a subset of
+        # the qualified native debugger interface.
+        _clear_dynamic_tools()
+        state._full_schema = []
+        raise DebuggerCatalogQualificationError(
+            "DEBUGGER_CATALOG_QUALIFICATION_FAILED: "
+            "DEBUGGER_REGISTRATION_FAILED: "
+            + "; ".join(debugger_failures)
+        )
 
     _report_tool_registration_failures(failures)
 
@@ -312,8 +549,16 @@ def _fetch_and_register_schema(load_all: bool = False) -> int:
     text, status = transport.do_request("GET", "/mcp/schema", timeout=10)
     if status != 200:
         raise RuntimeError(f"Failed to fetch schema: HTTP {status}")
-    raw = json.loads(text)
-    schema = _parse_schema(raw)
+    try:
+        raw = json.loads(text)
+        schema = _parse_schema(raw)
+    except Exception as exc:
+        if isolation.strict_url_enabled():
+            raise DebuggerCatalogQualificationError(
+                "DEBUGGER_CATALOG_QUALIFICATION_FAILED: "
+                f"DEBUGGER_SCHEMA_PARSE_FAILED: {exc}"
+            ) from exc
+        raise
     groups = None if load_all else state._default_groups
     return register_tools_from_schema(schema, groups=groups)
 

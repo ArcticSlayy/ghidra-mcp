@@ -47,12 +47,106 @@ def count_mcptool_annotations() -> int:
 def extract_annotated_paths() -> set[str]:
     """Extract all HTTP paths from @McpTool annotations."""
     paths = set()
-    pattern = re.compile(r'@McpTool\(\s*(?:value\s*=\s*)?["\']([^"\']+)["\']')
+    pattern = re.compile(
+        r'@McpTool\(\s*(?:(?:path|value)\s*=\s*)?["\']([^"\']+)["\']'
+    )
     for java_file in CORE_SRC.glob("*Service.java"):
         content = java_file.read_text()
         for match in pattern.finditer(content):
             paths.add(match.group(1))
     return paths
+
+
+def _balanced_region(source: str, opening_paren: int) -> tuple[str, int]:
+    """Return text inside one Java parenthesized region and its closing index."""
+    depth = 0
+    quote = None
+    escaped = False
+    for index in range(opening_paren, len(source)):
+        char = source[index]
+        if quote is not None:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = None
+            continue
+        if char in {'"', "'"}:
+            quote = char
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                return source[opening_paren + 1:index], index
+    raise AssertionError("Unbalanced Java annotation or method signature")
+
+
+def extract_java_tool_contracts(java_file: Path) -> dict[str, dict[str, object]]:
+    """Extract path, method, description, and @Param order from Java tools."""
+    source = java_file.read_text()
+    contracts: dict[str, dict[str, object]] = {}
+    cursor = 0
+    while True:
+        marker_match = re.search(r"@McpTool\s*\(", source[cursor:])
+        if marker_match is None:
+            break
+        annotation_start = cursor + marker_match.start()
+        annotation_open = cursor + marker_match.end() - 1
+        annotation, annotation_close = _balanced_region(source, annotation_open)
+
+        path_match = re.search(
+            r'\b(?:path|value)\s*=\s*"([^"]+)"', annotation
+        )
+        if path_match is None:
+            path_match = re.match(r'\s*"([^"]+)"', annotation)
+        if path_match is None:
+            raise AssertionError(
+                f"Could not extract @McpTool path near offset {annotation_start}"
+            )
+        path = path_match.group(1)
+
+        method_match = re.search(r'\bmethod\s*=\s*"([^"]+)"', annotation)
+        method = method_match.group(1).upper() if method_match else "GET"
+        description_match = re.search(
+            r'\bdescription\s*=\s*('
+            r'"(?:\\.|[^"\\])*"'
+            r'(?:\s*\+\s*"(?:\\.|[^"\\])*")*'
+            r')',
+            annotation,
+        )
+        description = ""
+        if description_match is not None:
+            description = "".join(
+                json.loads(literal)
+                for literal in re.findall(
+                    r'"(?:\\.|[^"\\])*"',
+                    description_match.group(1),
+                )
+            )
+
+        next_tool = source.find("@McpTool", annotation_close + 1)
+        response_start = source.find("public Response", annotation_close + 1)
+        if response_start < 0 or (
+            next_tool >= 0 and next_tool < response_start
+        ):
+            raise AssertionError(f"No public Response method follows {path}")
+        signature_open = source.find("(", response_start)
+        signature, signature_close = _balanced_region(source, signature_open)
+        params = re.findall(
+            r'@Param\s*\(\s*(?:value\s*=\s*)?"([^"]+)"',
+            signature,
+        )
+        if path in contracts:
+            raise AssertionError(f"Duplicate Java tool path: {path}")
+        contracts[path] = {
+            "method": method,
+            "params": params,
+            "description": description,
+        }
+        cursor = signature_close + 1
+    return contracts
 
 
 def extract_gui_only_paths() -> set[str]:
@@ -84,7 +178,9 @@ class TestAnnotatedEndpoints(unittest.TestCase):
     def test_no_duplicate_paths(self):
         """No two @McpTool annotations should have the same path."""
         paths = []
-        pattern = re.compile(r'@McpTool\(\s*(?:value\s*=\s*)?["\']([^"\']+)["\']')
+        pattern = re.compile(
+            r'@McpTool\(\s*(?:(?:path|value)\s*=\s*)?["\']([^"\']+)["\']'
+        )
         for java_file in CORE_SRC.glob("*Service.java"):
             content = java_file.read_text()
             for match in pattern.finditer(content):
@@ -138,6 +234,47 @@ class TestEndpointsJson(unittest.TestCase):
             self.assertIn("method", ep, f"Missing 'method' in endpoint: {ep}")
 
     @unittest.skipUnless(ENDPOINTS_JSON.exists(), "endpoints.json not found")
+    def test_declared_count_and_categories_cover_catalog(self):
+        data = json.loads(ENDPOINTS_JSON.read_text())
+        endpoints = data.get("endpoints", [])
+        self.assertEqual(data.get("total_endpoints"), len(endpoints))
+        used_categories = {
+            ep.get("category") for ep in endpoints if ep.get("category")
+        }
+        self.assertEqual(
+            used_categories - set(data.get("categories", {})),
+            set(),
+            "Every endpoint category must have top-level catalog metadata",
+        )
+
+    @unittest.skipUnless(ENDPOINTS_JSON.exists(), "endpoints.json not found")
+    def test_debugger_catalog_matches_java_contract(self):
+        """Debugger catalog metadata must exactly match its Java annotations."""
+        java_contracts = extract_java_tool_contracts(
+            CORE_SRC / "DebuggerService.java"
+        )
+        java_debugger = {
+            path: contract
+            for path, contract in java_contracts.items()
+            if path.startswith("/debugger/")
+        }
+        self.assertTrue(
+            java_debugger, "DebuggerService exposes no debugger contracts"
+        )
+
+        data = json.loads(ENDPOINTS_JSON.read_text())
+        catalog_debugger = {
+            endpoint["path"]: {
+                "method": endpoint.get("method", "GET").upper(),
+                "params": endpoint.get("params", []),
+                "description": endpoint.get("description", ""),
+            }
+            for endpoint in data.get("endpoints", [])
+            if endpoint.get("category") == "debugger"
+        }
+        self.assertEqual(catalog_debugger, java_debugger)
+
+    @unittest.skipUnless(ENDPOINTS_JSON.exists(), "endpoints.json not found")
     def test_catalog_tool_names_are_capi_safe_after_bridge_parsing(self):
         """The generated endpoint catalog should produce valid exposed MCP names."""
         from bridge_mcp_ghidra import _parse_schema
@@ -174,20 +311,22 @@ class TestBridgeIsDynamic(unittest.TestCase):
         import bridge_mcp_ghidra as bridge
 
         content = _bridge_source_text()
-        mgmt_count = len(re.findall(r"@mcp\.tool\(\)", content))
+        # Tool annotations add keyword arguments inside the decorator, so
+        # count the decorator opening rather than requiring an empty call.
+        mgmt_count = len(re.findall(r"@mcp\.tool\(", content))
         debugger_count = len(re.findall(r"@_debugger_tool\(\)", content))
         tool_count = mgmt_count + debugger_count
         self.assertEqual(
             tool_count,
             len(bridge._ALL_STATIC_TOOL_NAMES),
-            f"Bridge has {mgmt_count} @mcp.tool() + {debugger_count} "
+            f"Bridge has {mgmt_count} @mcp.tool(...) + {debugger_count} "
             f"@_debugger_tool() decorators ({tool_count}) but "
             f"{len(bridge._ALL_STATIC_TOOL_NAMES)} static tool names",
         )
         self.assertEqual(
             mgmt_count,
             len(bridge.MANAGEMENT_TOOL_NAMES),
-            "management @mcp.tool() decorators should match MANAGEMENT_TOOL_NAMES",
+            "management @mcp.tool(...) decorators should match MANAGEMENT_TOOL_NAMES",
         )
         self.assertEqual(
             debugger_count,

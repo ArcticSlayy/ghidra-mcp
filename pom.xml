@@ -114,6 +114,11 @@
         </dependency>
         <dependency>
             <groupId>ghidra</groupId>
+            <artifactId>ProposedUtils</artifactId>
+            <version>${ghidra.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>ghidra</groupId>
             <artifactId>Debugger-rmi-trace</artifactId>
             <version>${ghidra.version}</version>
         </dependency>
@@ -145,6 +150,34 @@
             <version>${ghidra.version}</version>
             <scope>test</scope>
         </dependency>
+        <!-- ProgramDB's test-time manager graph reaches these Ghidra modules
+             even when production code does not name them directly. Keep the
+             exact selected Ghidra distribution as the source of truth via
+             tools.setup ensure-prereqs. -->
+        <dependency>
+            <groupId>ghidra</groupId>
+            <artifactId>Graph</artifactId>
+            <version>${ghidra.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>ghidra</groupId>
+            <artifactId>PDB</artifactId>
+            <version>${ghidra.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>ghidra</groupId>
+            <artifactId>FunctionID</artifactId>
+            <version>${ghidra.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>ghidra</groupId>
+            <artifactId>javahelp</artifactId>
+            <version>${ghidra.version}</version>
+            <scope>test</scope>
+        </dependency>
         <!-- jdom2 (test only) — ghidra.framework.options.OptionType's static initializer
              builds a CUSTOM_TYPE constant that reaches SaveState -> jdom2. Any offline
              test that names an OptionType constant (e.g. the set_program_option type
@@ -154,6 +187,118 @@
             <groupId>org.jdom</groupId>
             <artifactId>jdom2</artifactId>
             <version>2.0.6.1</version>
+            <scope>test</scope>
+        </dependency>
+        <!-- Ghidra-bundled test runtime dependencies. The setup helper
+             installs these exact jars from the selected Ghidra 12.1.2 tree
+             into the local Maven repository. This avoids silently mixing a
+             different central version into Ghidra-backed tests. -->
+        <dependency>
+            <groupId>ghidra</groupId>
+            <artifactId>bcpkix-jdk18on</artifactId>
+            <version>${ghidra.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>ghidra</groupId>
+            <artifactId>bcprov-jdk18on</artifactId>
+            <version>${ghidra.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>ghidra</groupId>
+            <artifactId>bcutil-jdk18on</artifactId>
+            <version>${ghidra.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>ghidra</groupId>
+            <artifactId>commons-codec</artifactId>
+            <version>${ghidra.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>ghidra</groupId>
+            <artifactId>commons-collections4</artifactId>
+            <version>${ghidra.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>ghidra</groupId>
+            <artifactId>commons-compress</artifactId>
+            <version>${ghidra.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>ghidra</groupId>
+            <artifactId>commons-io</artifactId>
+            <version>${ghidra.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>ghidra</groupId>
+            <artifactId>commons-lang3</artifactId>
+            <version>${ghidra.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>ghidra</groupId>
+            <artifactId>commons-text</artifactId>
+            <version>${ghidra.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>ghidra</groupId>
+            <artifactId>failureaccess</artifactId>
+            <version>${ghidra.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>ghidra</groupId>
+            <artifactId>guava</artifactId>
+            <version>${ghidra.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>ghidra</groupId>
+            <artifactId>log4j-api</artifactId>
+            <version>${ghidra.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>ghidra</groupId>
+            <artifactId>log4j-core</artifactId>
+            <version>${ghidra.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>ghidra</groupId>
+            <artifactId>antlr-runtime</artifactId>
+            <version>${ghidra.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>ghidra</groupId>
+            <artifactId>isorelax</artifactId>
+            <version>${ghidra.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>ghidra</groupId>
+            <artifactId>msv</artifactId>
+            <version>${ghidra.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>ghidra</groupId>
+            <artifactId>relaxngDatatype</artifactId>
+            <version>${ghidra.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>ghidra</groupId>
+            <artifactId>xsdlib</artifactId>
+            <version>${ghidra.version}</version>
             <scope>test</scope>
         </dependency>
     </dependencies>

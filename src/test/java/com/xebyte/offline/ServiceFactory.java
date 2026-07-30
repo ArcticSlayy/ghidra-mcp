@@ -11,6 +11,7 @@ import com.xebyte.core.ListingService;
 import com.xebyte.core.MalwareSecurityService;
 import com.xebyte.core.ProgramProvider;
 import com.xebyte.core.EmulationService;
+import com.xebyte.core.PromptPolicyService;
 import com.xebyte.core.ProgramScriptService;
 import com.xebyte.core.SymbolLabelService;
 import com.xebyte.core.ThreadingStrategy;
@@ -72,6 +73,48 @@ public final class ServiceFactory {
             emulationService,
             headlessManagementService,
             debuggerService,
+        };
+    }
+
+    /**
+     * Build exactly the annotation-backed services scanned by the GUI plugin.
+     * HeadlessManagementService is intentionally absent: it is only supplied
+     * by GhidraMCPHeadlessServer and must never appear in GUI schema tests.
+     */
+    public static Object[] buildGuiServices() {
+        ProgramProvider provider = new StubProgramProvider();
+        ThreadingStrategy ts = new NoopThreadingStrategy();
+
+        ListingService listingService = new ListingService(provider);
+        CommentService commentService = new CommentService(provider, ts);
+        SymbolLabelService symbolLabelService = new SymbolLabelService(provider, ts);
+        FunctionService functionService = new FunctionService(provider, ts);
+        XrefCallGraphService xrefCallGraphService = new XrefCallGraphService(provider, ts);
+        DataTypeService dataTypeService = new DataTypeService(provider, ts);
+        DocumentationHashService documentationHashService =
+            new DocumentationHashService(provider, ts, new BinaryComparisonService());
+        documentationHashService.setFunctionService(functionService);
+        AnalysisService analysisService = new AnalysisService(provider, ts, functionService);
+        MalwareSecurityService malwareSecurityService = new MalwareSecurityService(provider, ts);
+        ProgramScriptService programScriptService = new ProgramScriptService(provider, ts);
+        EmulationService emulationService = new EmulationService(provider, ts);
+        DebuggerService debuggerService = new DebuggerService(provider, ts, null);
+        PromptPolicyService promptPolicyService = new PromptPolicyService();
+
+        return new Object[] {
+            listingService,
+            functionService,
+            commentService,
+            symbolLabelService,
+            xrefCallGraphService,
+            dataTypeService,
+            analysisService,
+            documentationHashService,
+            malwareSecurityService,
+            programScriptService,
+            emulationService,
+            debuggerService,
+            promptPolicyService,
         };
     }
 

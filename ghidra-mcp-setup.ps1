@@ -409,6 +409,7 @@ function Install-GhidraDependencies {
         @{ Artifact = "PDB";              RelPath = "Ghidra\Features\PDB\lib\PDB.jar" },
         @{ Artifact = "FunctionID";       RelPath = "Ghidra\Features\FunctionID\lib\FunctionID.jar" },
         @{ Artifact = "Help";             RelPath = "Ghidra\Framework\Help\lib\Help.jar" },
+        @{ Artifact = "javahelp";         RelPath = "Ghidra\Framework\Help\lib\javahelp-2.0.05.jar" },
         @{ Artifact = "Debugger-api";          RelPath = "Ghidra\Debug\Debugger-api\lib\Debugger-api.jar" },
         @{ Artifact = "Framework-TraceModeling"; RelPath = "Ghidra\Debug\Framework-TraceModeling\lib\Framework-TraceModeling.jar" },
         @{ Artifact = "Debugger-rmi-trace";    RelPath = "Ghidra\Debug\Debugger-rmi-trace\lib\Debugger-rmi-trace.jar" }
@@ -492,7 +493,9 @@ function Invoke-CleanAction {
         "DB",
         "Emulation",
         "PDB",
-        "FunctionID"
+        "FunctionID",
+        "Help",
+        "javahelp"
     )
 
     $m2Root = Join-Path $env:USERPROFILE ".m2\repository\ghidra"
@@ -692,7 +695,8 @@ function Invoke-PreflightChecks {
             "Ghidra\Framework\Emulation\lib\Emulation.jar",
             "Ghidra\Features\PDB\lib\PDB.jar",
             "Ghidra\Features\FunctionID\lib\FunctionID.jar",
-            "Ghidra\Framework\Help\lib\Help.jar"
+            "Ghidra\Framework\Help\lib\Help.jar",
+            "Ghidra\Framework\Help\lib\javahelp-2.0.05.jar"
         )
         foreach ($rel in $requiredJarPaths) {
             $full = Join-Path $ResolvedGhidraPath $rel
@@ -1207,7 +1211,9 @@ Write-LogInfo "Usage:"
 Write-Host "   Ghidra: Tools > GhidraMCP > Start MCP Server"
 Write-Host "   Python: uv run bridge-mcp-ghidra (from the project root), or 'python -m bridge_mcp_ghidra'"
 if ($InstallDebuggerDeps) {
-    Write-Host "   Debugger: python -m debugger (from project root)"
+    Write-Host "   Debugger: set a strong, nonblank GHIDRA_DEBUGGER_AUTH_TOKEN, then run"
+    Write-Host "             python -m debugger (from project root)"
+    Write-Host "             Start the bridge with the same token."
 }
 Write-Host ""
 Write-LogInfo "Default Server: http://127.0.0.1:8089/"

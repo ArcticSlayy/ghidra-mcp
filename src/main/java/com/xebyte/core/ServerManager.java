@@ -1,6 +1,8 @@
 package com.xebyte.core;
 
 import ghidra.framework.plugintool.PluginTool;
+import ghidra.framework.main.AppInfo;
+import ghidra.framework.model.Project;
 import ghidra.program.model.listing.Program;
 import ghidra.util.Msg;
 
@@ -29,8 +31,8 @@ public class ServerManager {
 
     private final Map<String, PluginTool> tools = new ConcurrentHashMap<>();
     private final AtomicReference<String> activeToolId = new AtomicReference<>();
-    private MultiToolProgramProvider programProvider;
-    private UdsHttpServer server;
+    private volatile MultiToolProgramProvider programProvider;
+    private volatile UdsHttpServer server;
     // Bound TCP port for the legacy HTTP transport when the plugin picked
     // a port-range fallback (issue #175). -1 means "TCP not running or
     // port unknown". Surfaced via /mcp/instance_info so the bridge can
@@ -49,6 +51,17 @@ public class ServerManager {
 
     public synchronized void registerTool(PluginTool tool,
             java.util.function.Consumer<UdsHttpServer> guiEndpoints) throws IOException {
+        registerTool(tool, guiEndpoints, true);
+    }
+
+    /**
+     * Register a ready tool while allowing the process-global lifecycle owner
+     * to decide whether a missing UDS listener may be created.
+     */
+    public synchronized void registerTool(
+            PluginTool tool,
+            java.util.function.Consumer<UdsHttpServer> guiEndpoints,
+            boolean allowServerStart) throws IOException {
         String toolId = String.valueOf(System.identityHashCode(tool));
         tools.put(toolId, tool);
         activeToolId.compareAndSet(null, toolId);
@@ -56,28 +69,40 @@ public class ServerManager {
 
         cleanStaleFiles();
 
-        if (server == null) {
-            programProvider = new MultiToolProgramProvider(tools, activeToolId);
+        if (server == null && allowServerStart) {
+            MultiToolProgramProvider candidateProvider =
+                new MultiToolProgramProvider(
+                    tools, activeToolId);
             com.xebyte.core.ThreadingStrategy ts = new com.xebyte.core.SwingThreadingStrategy();
 
-            ListingService listingService = new ListingService(programProvider);
-            CommentService commentService = new CommentService(programProvider, ts);
-            SymbolLabelService symbolLabelService = new SymbolLabelService(programProvider, ts);
-            FunctionService functionService = new FunctionService(programProvider, ts);
-            XrefCallGraphService xrefCallGraphService = new XrefCallGraphService(programProvider, ts);
-            DataTypeService dataTypeService = new DataTypeService(programProvider, ts);
-            DocumentationHashService documentationHashService = new DocumentationHashService(programProvider, ts, new BinaryComparisonService());
+            ListingService listingService = new ListingService(candidateProvider);
+            CommentService commentService = new CommentService(candidateProvider, ts);
+            SymbolLabelService symbolLabelService = new SymbolLabelService(candidateProvider, ts);
+            FunctionService functionService = new FunctionService(candidateProvider, ts);
+            XrefCallGraphService xrefCallGraphService = new XrefCallGraphService(candidateProvider, ts);
+            DataTypeService dataTypeService = new DataTypeService(candidateProvider, ts);
+            DocumentationHashService documentationHashService = new DocumentationHashService(candidateProvider, ts, new BinaryComparisonService());
             documentationHashService.setFunctionService(functionService);
-            AnalysisService analysisService = new AnalysisService(programProvider, ts, functionService);
-            MalwareSecurityService malwareSecurityService = new MalwareSecurityService(programProvider, ts);
-            ProgramScriptService programScriptService = new ProgramScriptService(programProvider, ts);
+            AnalysisService analysisService = new AnalysisService(candidateProvider, ts, functionService);
+            MalwareSecurityService malwareSecurityService = new MalwareSecurityService(candidateProvider, ts);
+            ProgramScriptService programScriptService = new ProgramScriptService(candidateProvider, ts);
 
-            AnnotationScanner scanner = new AnnotationScanner(programProvider,
+            AnnotationScanner scanner = new AnnotationScanner(candidateProvider,
                 listingService, functionService, commentService, symbolLabelService,
                 xrefCallGraphService, dataTypeService, analysisService,
                 documentationHashService, malwareSecurityService, programScriptService);
 
-            startServer(scanner, guiEndpoints);
+            MultiToolProgramProvider previousProvider =
+                programProvider;
+            programProvider = candidateProvider;
+            try {
+                startServer(scanner, guiEndpoints);
+            } catch (IOException | RuntimeException e) {
+                if (programProvider == candidateProvider) {
+                    programProvider = previousProvider;
+                }
+                throw e;
+            }
         }
     }
 
@@ -85,8 +110,11 @@ public class ServerManager {
         String toolId = String.valueOf(System.identityHashCode(tool));
         tools.remove(toolId);
         if (toolId.equals(activeToolId.get())) {
-            var iter = tools.keySet().iterator();
-            activeToolId.set(iter.hasNext() ? iter.next() : null);
+            activeToolId.set(
+                tools.keySet().stream()
+                    .sorted()
+                    .findFirst()
+                    .orElse(null));
         }
         Msg.info(this, "Deregistered tool " + toolId + " (remaining: " + tools.size() + ")");
 
@@ -120,11 +148,13 @@ public class ServerManager {
         hardenSocketDir(socketDir);
         Path socketPath = socketDir.resolve(getSocketName());
 
-        server = new UdsHttpServer(socketPath);
+        UdsHttpServer candidateServer =
+            new UdsHttpServer(socketPath);
 
-        // Register all annotation-scanned endpoints on the UDS server
-        for (EndpointDef ep : scanner.getEndpoints()) {
-            server.createContext(ep.path(), exchange -> {
+        try {
+            // Register all annotation-scanned endpoints on the UDS server.
+            for (EndpointDef ep : scanner.getEndpoints()) {
+                candidateServer.createContext(ep.path(), exchange -> {
                 try {
                     Map<String, String> query = parseQueryString(exchange.getRequestURI().getRawQuery());
                     Map<String, Object> body = "POST".equalsIgnoreCase(exchange.getRequestMethod())
@@ -137,30 +167,42 @@ public class ServerManager {
                     sendJsonResponse(exchange, Response.err(
                         "Internal server error. See the Ghidra application log for details.").toJson());
                 }
+                });
+            }
+
+            // Serve MCP tool schema
+            String schemaJson = scanner.generateSchema();
+            candidateServer.createContext("/mcp/schema", exchange -> {
+                try {
+                    sendJsonResponse(exchange, schemaJson);
+                } catch (Exception ignored) {}
             });
-        }
 
-        // Serve MCP tool schema
-        String schemaJson = scanner.generateSchema();
-        server.createContext("/mcp/schema", exchange -> {
+            // Live instance info — queried by bridge on demand
+            candidateServer.createContext("/mcp/instance_info", exchange -> {
+                try {
+                    sendJsonResponse(exchange, Response.ok(buildInstanceInfo()).toJson());
+                } catch (Exception ignored) {}
+            });
+
+            // Register GUI-specific endpoints
+            if (guiEndpoints != null) {
+                guiEndpoints.accept(candidateServer);
+            }
+
+            candidateServer.start();
+            server = candidateServer;
+        } catch (IOException | RuntimeException e) {
             try {
-                sendJsonResponse(exchange, schemaJson);
-            } catch (Exception ignored) {}
-        });
-
-        // Live instance info — queried by bridge on demand
-        server.createContext("/mcp/instance_info", exchange -> {
-            try {
-                sendJsonResponse(exchange, Response.ok(buildInstanceInfo()).toJson());
-            } catch (Exception ignored) {}
-        });
-
-        // Register GUI-specific endpoints
-        if (guiEndpoints != null) {
-            guiEndpoints.accept(server);
+                candidateServer.stop();
+            } catch (RuntimeException ignored) {
+                // The candidate never became the published UDS generation.
+            }
+            if (e instanceof IOException ioException) {
+                throw ioException;
+            }
+            throw e;
         }
-
-        server.start();
     }
 
     /** Send a JSON response on a transport-agnostic HttpExchange. */
@@ -209,42 +251,36 @@ public class ServerManager {
         String projectPath = "";
 
         PluginTool activeTool = getActiveTool();
-        if (activeTool != null) {
-            ghidra.framework.model.Project proj = activeTool.getProject();
-            if (proj != null) {
-                projectName = proj.getName();
-                projectPath = proj.getProjectLocator().toString();
-            }
+        Project project = resolveActiveProject(activeTool);
+        if (project != null) {
+            projectName = project.getName();
+            projectPath = project.getProjectLocator().toString();
         }
 
-        var openNames = new java.util.HashSet<String>();
-        if (activeTool != null) {
-            ghidra.framework.model.Project proj = activeTool.getProject();
-            if (proj != null) {
-                try {
-                    ghidra.framework.model.ToolManager tm = proj.getToolManager();
-                    if (tm != null) {
-                        for (PluginTool runningTool : tm.getRunningTools()) {
-                            ghidra.app.services.ProgramManager pm = runningTool.getService(ghidra.app.services.ProgramManager.class);
-                            if (pm != null) {
-                                for (Program p : pm.getAllOpenPrograms()) {
-                                    openNames.add(p.getName());
+        var openPaths = new java.util.HashSet<String>();
+        if (project != null) {
+            try {
+                ghidra.framework.model.ToolManager tm = project.getToolManager();
+                if (tm != null) {
+                    for (PluginTool runningTool : tm.getRunningTools()) {
+                        ghidra.app.services.ProgramManager pm = runningTool.getService(ghidra.app.services.ProgramManager.class);
+                        if (pm != null) {
+                            for (Program p : pm.getAllOpenPrograms()) {
+                                if (p.getDomainFile() != null) {
+                                    openPaths.add(p.getDomainFile().getPathname());
                                 }
                             }
                         }
                     }
-                } catch (Exception e) {
-                    Msg.warn(this, "Failed to query running tools: " + e.getMessage());
                 }
+            } catch (Exception e) {
+                Msg.warn(this, "Failed to query running tools: " + e.getMessage());
             }
         }
 
         var programs = new java.util.ArrayList<Map<String, Object>>();
-        if (activeTool != null) {
-            ghidra.framework.model.Project proj = activeTool.getProject();
-            if (proj != null) {
-                collectPrograms(proj.getProjectData().getRootFolder(), openNames, programs);
-            }
+        if (project != null && project.getProjectData() != null) {
+            collectPrograms(project.getProjectData().getRootFolder(), openPaths, programs);
         }
 
         var info = new LinkedHashMap<String, Object>();
@@ -261,6 +297,21 @@ public class ServerManager {
         return info;
     }
 
+    /**
+     * Resolve the single project represented by instance_info. A CodeBrowser
+     * tool normally owns its project, but FrontEnd-launched plugin tools can
+     * legitimately return null while AppInfo still tracks the active project.
+     */
+    static Project resolveActiveProject(PluginTool activeTool) {
+        if (activeTool != null) {
+            Project toolProject = activeTool.getProject();
+            if (toolProject != null) {
+                return toolProject;
+            }
+        }
+        return AppInfo.getActiveProject();
+    }
+
     private void stopServer() {
         if (server != null) {
             Msg.info(this, "Stopping GhidraMCP UDS server...");
@@ -271,16 +322,16 @@ public class ServerManager {
     }
 
     private void collectPrograms(ghidra.framework.model.DomainFolder folder,
-            java.util.Set<String> openNames, java.util.List<Map<String, Object>> out) {
+            java.util.Set<String> openPaths, java.util.List<Map<String, Object>> out) {
         for (ghidra.framework.model.DomainFile df : folder.getFiles()) {
             var entry = new LinkedHashMap<String, Object>();
             entry.put("name", df.getName());
             entry.put("path", df.getPathname());
-            entry.put("open", openNames.contains(df.getName()));
+            entry.put("open", openPaths.contains(df.getPathname()));
             out.add(entry);
         }
         for (ghidra.framework.model.DomainFolder sub : folder.getFolders()) {
-            collectPrograms(sub, openNames, out);
+            collectPrograms(sub, openPaths, out);
         }
     }
 

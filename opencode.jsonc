@@ -1,0 +1,42 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+
+  // Keep Ghidra's qualification contract available to whichever provider,
+  // model, agent, and mode the user selects.
+  "instructions": [
+    "docs/OPENCODE_GHIDRA_WORKFLOW.md"
+  ],
+
+  // Project-only qualification bridge. Global providers, models, agents, and
+  // the user's selected mode remain untouched.
+  "mcp": {
+    "ghidra_qualification": {
+      "type": "local",
+      "command": [
+        "uv",
+        "run",
+        "bridge-mcp-ghidra",
+        "--transport",
+        "stdio"
+      ],
+      "enabled": true,
+      // Outlives bridge attach (max 165 seconds) and detach (135 seconds),
+      // both of which include a 15-second margin over Java's deadline.
+      "timeout": 180000,
+      "environment": {
+        "GHIDRA_MCP_URL": "http://127.0.0.1:18089",
+        "GHIDRA_MCP_STRICT_URL": "1",
+        "GHIDRA_MCP_EXPECT_PROJECT": "GhidraMCP-Qualification",
+        "GHIDRA_MCP_REQUIRE_PROGRAM_SELECTORS": "1",
+        "GHIDRA_DEBUGGER_TOOLS": "0",
+        "PYTHONIOENCODING": "utf-8"
+      }
+    }
+  },
+
+  // Prompt for qualification MCP calls in normal interactive sessions.
+  // Do not use OpenCode --auto for qualification: it auto-approves ask rules.
+  "permission": {
+    "ghidra_qualification_*": "ask"
+  }
+}

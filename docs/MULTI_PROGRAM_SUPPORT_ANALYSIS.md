@@ -2,6 +2,11 @@
 
 Generated: December 10, 2025
 
+> **Historical snapshot.** This document records the pre-migration state and
+> its line numbers/status tables are not a description of the current v6
+> implementation. Use the live `/mcp/schema`, strict program-routing guidance
+> in `README.md`, and `docs/OPENCODE_GHIDRA_WORKFLOW.md` for current behavior.
+
 ## Summary
 
 - **Total Endpoints:** 127

@@ -777,6 +777,68 @@ def test_run_deploy_tests_default_does_not_import_benchmark(
     assert calls == ["smoke"]
 
 
+def test_close_running_ghidra_terminates_only_selected_install_pid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+):
+    from tools.setup import ghidra
+
+    selected = {
+        "pid": 1234,
+        "name": "java.exe",
+        "command": r"C:\Tools\Ghidra-Selected\support\launch.bat",
+    }
+    unrelated = {
+        "pid": 5678,
+        "name": "java.exe",
+        "command": r"C:\Tools\Ghidra-Other\support\launch.bat",
+    }
+    terminated: list[int] = []
+
+    monkeypatch.setattr(
+        ghidra, "_find_matching_ghidra_processes", lambda _path: [selected]
+    )
+    monkeypatch.setattr(
+        ghidra, "_find_mismatched_ghidra_processes", lambda _path: [unrelated]
+    )
+    monkeypatch.setattr(
+        ghidra, "_mcp_request", lambda *_args, **_kwargs: (200, {"ok": True})
+    )
+    monkeypatch.setattr(ghidra, "_terminate_process", terminated.append)
+
+    assert ghidra.close_running_ghidra_for_deploy(
+        tmp_path,
+        Path(r"C:\Tools\Ghidra-Selected"),
+        mcp_url="http://127.0.0.1:8089",
+        wait_seconds=0,
+    )
+
+    assert terminated == [1234]
+    output = capsys.readouterr().out
+    assert "PID 5678" in output
+    assert "Force-killing Ghidra PID 1234" in output
+    assert "Force-killing Ghidra PID 5678" not in output
+
+
+def test_windows_terminate_process_uses_pid_not_image_name(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from tools.setup import ghidra
+
+    invocations: list[list[str]] = []
+    monkeypatch.setattr(ghidra.os, "name", "nt")
+    monkeypatch.setattr(
+        ghidra.subprocess,
+        "run",
+        lambda command, **_kwargs: invocations.append(list(command))
+        or _FakeCompleted(),
+    )
+
+    ghidra._terminate_process(4242)
+
+    assert invocations == [["taskkill", "/PID", "4242", "/F"]]
+    assert "/IM" not in invocations[0]
+
+
 # ---------------------------------------------------------------------------
 # mark_extension_known_in_tool_config — suppress Ghidra's first-run plugin
 # dialog by recording the extension as already known. Without this the user
@@ -1023,86 +1085,35 @@ def test_patch_ghidra_user_configs_no_target_keeps_legacy_glob(tmp_path: Path):
 
 
 # ---------------------------------------------------------------------------
-# Debugger-live test environmental skip. The release-tier deploy used to
-# fail outright on machines without the Windows Debugger Toolkit / a
-# built BenchmarkDebug.exe — masking real test results as "release tier
-# is broken." A DebuggerLiveTestSkipped sentinel exception now lets the
-# caller turn those environmental gaps into a SKIPPED line without
-# failing the gate.
+# Debugger-live deployment tier. The former generic-launch smoke path could
+# not prove exact target identity or safe cleanup, so it now fails closed and
+# directs operators to the controlled fixture acceptance workflow.
 # ---------------------------------------------------------------------------
 
 
-def test_debugger_live_skipped_on_non_windows(
+def test_debugger_live_requires_controlled_windows_qualification(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     from tools.setup import ghidra
 
     monkeypatch.setattr(ghidra.os, "name", "posix")
-    with pytest.raises(ghidra.DebuggerLiveTestSkipped, match="Windows-only"):
+    with pytest.raises(
+        ghidra.DebuggerLiveQualificationRequired,
+        match="controlled Windows x64 fixture",
+    ):
         ghidra.run_debugger_live_test(tmp_path, "http://127.0.0.1:8089")
 
 
-def test_debugger_live_skipped_when_benchmarkdebug_missing(
+def test_debugger_live_requires_controlled_workflow_on_windows(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     from tools.setup import ghidra
 
     monkeypatch.setattr(ghidra.os, "name", "nt")
-    # Fresh tmp_path → no BenchmarkDebug.exe at the expected location.
-    with pytest.raises(ghidra.DebuggerLiveTestSkipped, match="BenchmarkDebug.exe"):
-        ghidra.run_debugger_live_test(tmp_path, "http://127.0.0.1:8089")
-
-
-def test_debugger_live_skipped_on_environmental_launch_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    """A /debugger/launch failure whose error matches a known-environmental
-    hint (no WDK, ghidratrace mismatch, dbgeng missing) gets re-classified
-    as a skip, not a regression."""
-    from tools.setup import ghidra
-
-    monkeypatch.setattr(ghidra.os, "name", "nt")
-    # Pretend BenchmarkDebug.exe exists so we reach the launch path.
-    benchmark_path = tmp_path / ghidra.DEFAULT_BENCHMARK_DEBUG_EXE
-    benchmark_path.parent.mkdir(parents=True, exist_ok=True)
-    benchmark_path.write_bytes(b"")
-
-    def fake_mcp_request(repo_root, mcp_url, path, **kwargs):
-        return 200, {"error": "Debugger launch failed using 'dbgeng (.bat)': null"}
-
-    monkeypatch.setattr(ghidra, "_mcp_request", fake_mcp_request)
-    monkeypatch.setattr(ghidra, "load_env_file", lambda _p: {})
-    # The function's `finally:` block calls _terminate_processes_by_name
-    # which spawns `taskkill` when os.name == "nt". On Linux CI that
-    # binary doesn't exist and the subprocess.run raises FileNotFoundError
-    # *out of the finally*, masking the test's actual outcome. Stub.
-    monkeypatch.setattr(ghidra, "_terminate_processes_by_name", lambda _name: None)
-
-    with pytest.raises(ghidra.DebuggerLiveTestSkipped, match="Debugger backend unavailable"):
-        ghidra.run_debugger_live_test(tmp_path, "http://127.0.0.1:8089")
-
-
-def test_debugger_live_raises_runtime_error_on_real_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    """A non-environmental error (something the test actually caught)
-    must still bubble up as RuntimeError so the release gate fails."""
-    from tools.setup import ghidra
-
-    monkeypatch.setattr(ghidra.os, "name", "nt")
-    benchmark_path = tmp_path / ghidra.DEFAULT_BENCHMARK_DEBUG_EXE
-    benchmark_path.parent.mkdir(parents=True, exist_ok=True)
-    benchmark_path.write_bytes(b"")
-
-    def fake_mcp_request(repo_root, mcp_url, path, **kwargs):
-        return 200, {"error": "Unexpected internal state in trace handler"}
-
-    monkeypatch.setattr(ghidra, "_mcp_request", fake_mcp_request)
-    monkeypatch.setattr(ghidra, "load_env_file", lambda _p: {})
-    monkeypatch.setattr(ghidra, "_terminate_processes_by_name", lambda _name: None)
-
-    # Real test failure must NOT be swallowed as a skip.
-    with pytest.raises(RuntimeError, match="Unexpected internal state"):
+    with pytest.raises(
+        ghidra.DebuggerLiveQualificationRequired,
+        match="generic-launch",
+    ):
         ghidra.run_debugger_live_test(tmp_path, "http://127.0.0.1:8089")
 
 
@@ -1223,18 +1234,53 @@ def test_install_ghidratrace_invokes_pip_with_force_reinstall(
     assert str(wheel) in invocations[1]
 
 
-def test_run_release_regression_catches_debugger_skip(
-    monkeypatch: pytest.MonkeyPatch, capsys
+def test_run_deploy_tests_debugger_live_requires_qualification_without_reset(
+    monkeypatch: pytest.MonkeyPatch,
 ):
-    """When debugger-live throws DebuggerLiveTestSkipped, the release
-    regression tier prints SKIPPED and reports success — does NOT fail
-    the gate."""
     from tools.setup import ghidra
 
-    def fake_skipped(*args, **kwargs):
-        raise ghidra.DebuggerLiveTestSkipped("test reason here")
+    calls: list[str] = []
+    monkeypatch.setattr(
+        ghidra, "run_default_smoke_test", lambda *_args: calls.append("smoke")
+    )
+    monkeypatch.setattr(
+        ghidra,
+        "reset_benchmark_fixture",
+        lambda *_args: pytest.fail("debugger-live must not reset the benchmark"),
+    )
+    monkeypatch.setattr(
+        ghidra,
+        "_mcp_request",
+        lambda *_args, **_kwargs: pytest.fail(
+            "debugger-live must not enable benchmark prompt policy"
+        ),
+    )
 
-    # Stub every other tier step so we isolate the skip handling.
+    def require_qualification(*_args, **_kwargs):
+        calls.append("debugger-live")
+        raise ghidra.DebuggerLiveQualificationRequired(
+            "controlled qualification required"
+        )
+
+    monkeypatch.setattr(ghidra, "run_debugger_live_test", require_qualification)
+
+    with pytest.raises(
+        ghidra.DebuggerLiveQualificationRequired,
+        match="controlled qualification",
+    ):
+        ghidra.run_deploy_tests(
+            Path("C:/repo"), "http://127.0.0.1:8089", ["debugger-live"]
+        )
+
+    assert calls == ["smoke", "debugger-live"]
+
+
+def test_run_release_regression_requires_debugger_before_project_mutation(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from tools.setup import ghidra
+
+    calls: list[str] = []
     for name in (
         "reset_benchmark_fixture",
         "run_selected_endpoint_contract_test",
@@ -1243,11 +1289,26 @@ def test_run_release_regression_catches_debugger_skip(
         "run_multi_program_targeting_test",
         "run_negative_contract_test",
     ):
-        monkeypatch.setattr(ghidra, name, lambda *_args, **_kw: None)
-    monkeypatch.setattr(ghidra, "run_debugger_live_test", fake_skipped)
+        monkeypatch.setattr(
+            ghidra,
+            name,
+            lambda *_args, _name=name, **_kwargs: calls.append(_name),
+        )
 
-    ghidra.run_release_regression_tests(Path("C:/repo"), "http://127.0.0.1:8089")
+    def require_qualification(*_args, **_kwargs):
+        calls.append("debugger-live")
+        raise ghidra.DebuggerLiveQualificationRequired(
+            "controlled qualification required"
+        )
 
-    out = capsys.readouterr().out
-    assert "SKIPPED debugger live test: test reason here" in out
-    assert "Release regression tier passed." in out
+    monkeypatch.setattr(ghidra, "run_debugger_live_test", require_qualification)
+
+    with pytest.raises(
+        ghidra.DebuggerLiveQualificationRequired,
+        match="controlled qualification",
+    ):
+        ghidra.run_release_regression_tests(
+            Path("C:/repo"), "http://127.0.0.1:8089"
+        )
+
+    assert calls == ["debugger-live"]

@@ -12,18 +12,26 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $pesterMinVersion = [version]'5.5.0'
+$pesterMaxVersion = [version]'6.0.0'
+$pesterInstallVersion = '5.7.1'
 $installed = Get-Module -ListAvailable -Name Pester |
-    Where-Object { [version]$_.Version -ge $pesterMinVersion } |
+    Where-Object {
+        [version]$_.Version -ge $pesterMinVersion -and
+        [version]$_.Version -lt $pesterMaxVersion
+    } |
     Sort-Object Version -Descending |
     Select-Object -First 1
 
 if (-not $installed) {
-    Write-Host "Pester >= $pesterMinVersion not found. Installing to CurrentUser..." -ForegroundColor Yellow
+    Write-Host "Supported Pester 5.x not found. Installing $pesterInstallVersion to CurrentUser..." -ForegroundColor Yellow
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-    Install-Module -Name Pester -MinimumVersion $pesterMinVersion `
+    Install-Module -Name Pester -RequiredVersion $pesterInstallVersion `
         -Scope CurrentUser -Force -SkipPublisherCheck -AllowClobber
     $installed = Get-Module -ListAvailable -Name Pester |
-        Where-Object { [version]$_.Version -ge $pesterMinVersion } |
+        Where-Object {
+            [version]$_.Version -ge $pesterMinVersion -and
+            [version]$_.Version -lt $pesterMaxVersion
+        } |
         Sort-Object Version -Descending |
         Select-Object -First 1
 }

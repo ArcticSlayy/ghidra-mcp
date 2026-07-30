@@ -63,11 +63,16 @@ import ghidra.program.model.block.CodeBlockReferenceIterator;
 
 import com.xebyte.core.BinaryComparisonService;
 import com.xebyte.core.AnnotationScanner;
+import com.xebyte.core.DirectGuiRoutePolicy;
 import com.xebyte.core.EndpointDef;
+import com.xebyte.core.ExactOpenProgramResolver;
 import com.xebyte.core.FrontEndProgramProvider;
+import com.xebyte.core.GuiRouteCatalog;
 import com.xebyte.core.JsonHelper;
 import com.xebyte.core.NamingPolicy;
 import com.xebyte.core.ServerManager;
+import com.xebyte.core.ServerPortPolicy;
+import com.xebyte.core.ServiceUtils;
 
 import ghidra.framework.main.ApplicationLevelPlugin;
 
@@ -185,7 +190,7 @@ class VersionInfo {
     shortDescription = "GhidraMCP - HTTP server plugin",
     description = "GhidraMCP - Starts an embedded HTTP server to expose program data via REST API and MCP bridge. " +
                   "Provides 177 endpoints for reverse engineering automation. " +
-                  "Port configurable via Tool Options. " +
+                  "Port configurable via Tool Options or the strict -Dghidra.mcp.port process override. " +
                   "Features: function analysis, decompilation, symbol management, cross-references, label operations, " +
                   "high-performance batch data analysis, field-level structure analysis, advanced call graph analysis, " +
                   "malware analysis (IOC extraction, behavior detection, anti-analysis detection), and Ghidra script automation. " +
@@ -194,11 +199,11 @@ class VersionInfo {
 public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
 
     // Static singleton: one HTTP server shared across all CodeBrowser windows (fixes #35)
-    private static HttpServer server;
-    private static ExecutorService httpExecutorRef; // exposed for /mcp/health
+    private static volatile HttpServer server;
+    private static volatile ExecutorService httpExecutorRef; // exposed for /mcp/health
     private static final AtomicInteger activeRequests = new AtomicInteger(0);
     private static final long serverStartMillis = System.currentTimeMillis();
-    private static int instanceCount = 0;
+    private static volatile int instanceCount = 0;
     // Live plugin instances. The TCP server's route lambdas capture the
     // owning instance's services (programProvider, listingService, …); when
     // that instance is disposed first while others survive, the routes are
@@ -206,10 +211,21 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
     // ownership to a survivor by restarting the server with its services.
     private static final java.util.List<GhidraMCPPlugin> liveInstances =
         new java.util.concurrent.CopyOnWriteArrayList<>();
+    private static final Object SERVER_LIFECYCLE_LOCK =
+        new Object();
+    private static volatile GhidraMCPPlugin lifecycleOwner;
     private boolean ownsServer = false; // true if this instance started the server
+    private final AtomicInteger ownedTcpActiveRequests =
+        new AtomicInteger(0);
+    private volatile boolean tcpRoutesAccepting;
+    private final AtomicBoolean providerReleasePending =
+        new AtomicBoolean(false);
+    private final AtomicBoolean providerReleaseStarted =
+        new AtomicBoolean(false);
     private static final String OPTION_CATEGORY_NAME = "GhidraMCP HTTP Server";
     private static final String PORT_OPTION_NAME = "Server Port";
     private static final int DEFAULT_PORT = 8089;
+    private static final String PORT_PROPERTY_NAME = "ghidra.mcp.port";
     private static final String UDS_ENABLED_OPTION = "Enable UDS Transport";
     private static final String TCP_ENABLED_OPTION = "Enable TCP Transport";
     private static final String STRICT_NAMING_ENFORCEMENT_OPTION = "Strict Naming Enforcement";
@@ -244,6 +260,7 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
     // HTTP server timeout constants (v1.6.1)
     private static final int HTTP_CONNECTION_TIMEOUT_SECONDS = 180;  // 3 minutes for connection timeout
     private static final int HTTP_IDLE_TIMEOUT_SECONDS = 300;        // 5 minutes for idle connections
+    private static final long TCP_DRAIN_TIMEOUT_MS = 15_000;
     private static final int BATCH_OPERATION_CHUNK_SIZE = 20;        // Process batch operations in chunks of 20
 
     // Menu actions for Tools > GhidraMCP submenu
@@ -282,10 +299,29 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
     private final com.xebyte.core.DebuggerService debuggerService;
     private final com.xebyte.core.PromptPolicyService promptPolicyService;
 
+    /**
+     * Compose the schema that a running GUI plugin publishes. Direct HTTP
+     * contexts are deliberately opt-in via {@link GuiRouteCatalog}; adding a
+     * context for privileged or headless-only work cannot expand MCP tools.
+     */
+    public static List<AnnotationScanner.ToolDescriptor> composeGuiSchemaDescriptors(
+            Collection<AnnotationScanner.ToolDescriptor> scannedDescriptors,
+            Collection<AnnotationScanner.ToolDescriptor> registeredDirectDescriptors) {
+        List<AnnotationScanner.ToolDescriptor> all = new ArrayList<>(scannedDescriptors);
+        all.addAll(registeredDirectDescriptors);
+        return AnnotationScanner.normalizedDescriptors(all);
+    }
+
+    private void registerSchemaGuiRoute(HttpServer target,
+            List<AnnotationScanner.ToolDescriptor> schemaDescriptors,
+            String path, com.sun.net.httpserver.HttpHandler handler) {
+        GuiRouteCatalog.Route route = GuiRouteCatalog.requireSafeSchemaRoute(path);
+        target.createContext(route.path(), handler);
+        schemaDescriptors.add(route.descriptor());
+    }
+
     public GhidraMCPPlugin(PluginTool tool) {
         super(tool);
-        instanceCount++;
-        liveInstances.add(this);
 
         // Initialize service layer — FrontEnd mode: opens programs on-demand from project
         this.programProvider = new FrontEndProgramProvider(tool, this);
@@ -329,7 +365,8 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
         options.registerOption(PORT_OPTION_NAME, DEFAULT_PORT,
             null,
             "The network port number the TCP transport will listen on. " +
-            "Requires Ghidra restart or plugin reload to take effect after changing.");
+            "Requires Ghidra restart or plugin reload to take effect after changing. " +
+            "The -Dghidra.mcp.port JVM property overrides this value and binds strictly without fallback.");
         options.registerOption(UDS_ENABLED_OPTION, DEFAULT_UDS_ENABLED, null,
             "Enable Unix Domain Socket transport for local multi-instance support.");
         options.registerOption(TCP_ENABLED_OPTION, DEFAULT_TCP_ENABLED, null,
@@ -345,57 +382,123 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
         migrateLegacyNamingOption(options);
         refreshNamingPolicyFromOptions();
 
-        boolean udsEnabled = options.getBoolean(UDS_ENABLED_OPTION, DEFAULT_UDS_ENABLED);
-        boolean tcpEnabled = options.getBoolean(TCP_ENABLED_OPTION, DEFAULT_TCP_ENABLED);
+        initializeLifecycleAndServers(options);
+        createMenuActions();
+    }
 
-        // Start UDS if enabled
-        boolean udsOk = false;
-        if (udsEnabled) {
-            try {
-                ServerManager.getInstance().registerTool(tool, null);
-                udsOk = true;
-                Msg.info(this, "GhidraMCP UDS server active at " + ServerManager.getInstance().getSocketPath());
-            } catch (IOException e) {
-                Msg.warn(this, "Failed to start UDS server: " + e.getMessage());
+    private void initializeLifecycleAndServers(Options options) {
+        synchronized (SERVER_LIFECYCLE_LOCK) {
+            // Publish only a fully constructed service instance. Disposal can
+            // never select a constructor-in-progress survivor.
+            liveInstances.add(this);
+            instanceCount++;
+
+            boolean udsEnabled =
+                options.getBoolean(
+                    UDS_ENABLED_OPTION, DEFAULT_UDS_ENABLED);
+            boolean tcpEnabled =
+                options.getBoolean(
+                    TCP_ENABLED_OPTION, DEFAULT_TCP_ENABLED);
+            boolean anyRunning =
+                isServerRunning() ||
+                ServerManager.getInstance().isRunning();
+            if (lifecycleOwner == null || !anyRunning) {
+                lifecycleOwner = this;
             }
-        }
+            boolean isOwner = lifecycleOwner == this;
 
-        // Start TCP if enabled, or as safety net if nothing else is running
-        if (tcpEnabled || (!udsOk && !tcpEnabled)) {
-            if (server != null && isServerRunning()) {
-                Msg.info(this, "GhidraMCP TCP server already running — sharing with this tool window.");
-            } else {
+            ServerPortPolicy.Selection initialTcpSelection = null;
+            IOException initialTcpConfigurationError = null;
+            if (tcpEnabled) {
                 try {
-                    startServer();
-                    ownsServer = true;
-                    // Surface the ACTUAL bound port (may differ from the
-                    // configured port when port-range fallback fired -- see
-                    // Copilot review on #175). Falls back to configured port
-                    // if for some reason the bound-port wasn't recorded.
-                    int actualPort = ServerManager.getInstance().getBoundTcpPort();
-                    int configuredPort = options.getInt(PORT_OPTION_NAME, DEFAULT_PORT);
-                    int displayedPort = actualPort > 0 ? actualPort : configuredPort;
-                    String portStr = displayedPort == configuredPort
-                        ? String.valueOf(displayedPort)
-                        : (displayedPort + " (fallback; configured " + configuredPort + " was in use)");
-                    if (!tcpEnabled) {
-                        Msg.warn(this, "GhidraMCP: UDS failed or disabled — started TCP on port " + portStr + " as safety net.");
-                    } else {
-                        Msg.info(this, "GhidraMCP TCP server active on port " + portStr);
-                    }
+                    initialTcpSelection =
+                        resolveTcpPortSelection(options);
                 } catch (IOException e) {
-                    Msg.error(this, "Failed to start TCP server: " + e.getMessage(), e);
-                    if (!udsOk) {
-                        Msg.showError(this, null, "GhidraMCP Server Error",
-                            "Failed to start MCP server.\n\n" +
-                            "No transports are running.\n\n" +
-                            "Error: " + e.getMessage());
+                    initialTcpConfigurationError = e;
+                    Msg.showError(
+                        this, null, "GhidraMCP Server Error",
+                        "Invalid TCP server configuration. No transport was "
+                            + "started.\n\nError: " + e.getMessage());
+                }
+            }
+
+            boolean udsOk = false;
+            try {
+                // Every ready window is registered for multi-tool routing,
+                // but only the lifecycle owner may create a missing global
+                // UDS listener.
+                ServerManager.getInstance().registerTool(
+                    tool, null,
+                    initialTcpConfigurationError == null &&
+                        udsEnabled && isOwner);
+                udsOk = ServerManager.getInstance().isRunning();
+                if (udsOk) {
+                    Msg.info(this,
+                        "GhidraMCP UDS server active at " +
+                            ServerManager.getInstance()
+                                .getSocketPath());
+                }
+            } catch (IOException e) {
+                Msg.warn(this,
+                    "Failed to start UDS server: " +
+                        e.getMessage());
+            }
+
+            // Only the same locked lifecycle owner may create or rebind TCP.
+            if (initialTcpConfigurationError == null && isOwner &&
+                    (tcpEnabled || (!udsOk && !tcpEnabled))) {
+                if (isServerRunning()) {
+                    Msg.info(this,
+                        "GhidraMCP TCP server already running — sharing "
+                            + "with this tool window.");
+                } else {
+                    try {
+                        if (initialTcpSelection == null) {
+                            initialTcpSelection =
+                                resolveTcpPortSelection(options);
+                        }
+                        startServer(initialTcpSelection);
+                        int actualPort =
+                            ServerManager.getInstance()
+                                .getBoundTcpPort();
+                        int configuredPort =
+                            initialTcpSelection.port();
+                        int displayedPort =
+                            actualPort > 0
+                                ? actualPort
+                                : configuredPort;
+                        String portStr =
+                            displayedPort == configuredPort
+                                ? (displayedPort + " (" +
+                                    initialTcpSelection.source() + ")")
+                                : (displayedPort +
+                                    " (fallback; configured " +
+                                    configuredPort + " was in use)");
+                        if (!tcpEnabled) {
+                            Msg.warn(this,
+                                "GhidraMCP: UDS failed or disabled — "
+                                    + "started TCP on port " + portStr +
+                                    " as safety net.");
+                        } else {
+                            Msg.info(this,
+                                "GhidraMCP TCP server active on port " +
+                                    portStr);
+                        }
+                    } catch (IOException e) {
+                        Msg.error(this,
+                            "Failed to start TCP server: " +
+                                e.getMessage(), e);
+                        if (!udsOk) {
+                            Msg.showError(this, null,
+                                "GhidraMCP Server Error",
+                                "Failed to start MCP server.\n\n" +
+                                    "No transports are running.\n\n" +
+                                    "Error: " + e.getMessage());
+                        }
                     }
                 }
             }
         }
-
-        createMenuActions();
     }
 
     private boolean isServerRunning() {
@@ -464,61 +567,131 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
     }
 
     private void stopServer() {
-        if (server != null) {
+        tcpRoutesAccepting = false;
+        HttpServer serverToStop = server;
+        ExecutorService executorToStop = httpExecutorRef;
+        if (serverToStop != null) {
             Msg.info(this, "Stopping GhidraMCP HTTP server...");
             try {
-                server.stop(1);
-                Thread.sleep(100);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
+                serverToStop.stop(1);
+            } finally {
+                if (server == serverToStop) {
+                    server = null;
+                }
+                if (httpExecutorRef == executorToStop) {
+                    httpExecutorRef = null;
+                }
+                ServerManager.getInstance()
+                    .setBoundTcpPort(-1);
             }
-            server = null;
-            // Clear the advertised TCP port so /mcp/instance_info doesn't
-            // report a stale port after the listener stops (Copilot #196
-            // review item).
-            ServerManager.getInstance().setBoundTcpPort(-1);
+            if (executorToStop != null) {
+                executorToStop.shutdown();
+                try {
+                    if (!executorToStop.awaitTermination(
+                            TCP_DRAIN_TIMEOUT_MS,
+                            TimeUnit.MILLISECONDS)) {
+                        executorToStop.shutdownNow();
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    executorToStop.shutdownNow();
+                }
+            }
+            long drainDeadline =
+                System.nanoTime() +
+                TimeUnit.MILLISECONDS.toNanos(
+                    TCP_DRAIN_TIMEOUT_MS);
+            while (ownedTcpActiveRequests.get() != 0 &&
+                    System.nanoTime() < drainDeadline) {
+                try {
+                    Thread.sleep(25);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+            if (ownedTcpActiveRequests.get() != 0) {
+                Msg.warn(this,
+                    "GhidraMCP TCP route drain timed out with " +
+                        ownedTcpActiveRequests.get() +
+                        " owner request(s) still active; provider release "
+                        + "will fail closed.");
+            }
             Msg.info(this, "GhidraMCP HTTP server stopped.");
         }
+        // This instance no longer owns live TCP route bindings. Keeping this
+        // historical bit set would let a stale, non-owner window disrupt a
+        // server that a different window starts later.
+        ownsServer = false;
     }
 
     private void updateMenuActionStates() {
         boolean anyRunning = isServerRunning() || ServerManager.getInstance().isRunning();
-        startServerAction.setEnabled(!anyRunning);
-        stopServerAction.setEnabled(anyRunning);
-        restartServerAction.setEnabled(anyRunning);
+        boolean canManage = canManageGlobalServers();
+        if (startServerAction != null) {
+            startServerAction.setEnabled(!anyRunning);
+        }
+        if (stopServerAction != null) {
+            stopServerAction.setEnabled(anyRunning && canManage);
+        }
+        if (restartServerAction != null) {
+            restartServerAction.setEnabled(anyRunning && canManage);
+        }
+    }
+
+    private boolean canManageGlobalServers() {
+        return lifecycleOwner == this;
+    }
+
+    private boolean claimLifecycleOwnershipForStart() {
+        synchronized (SERVER_LIFECYCLE_LOCK) {
+            boolean anyRunning =
+                isServerRunning() ||
+                ServerManager.getInstance().isRunning();
+            if (lifecycleOwner == null || !anyRunning) {
+                lifecycleOwner = this;
+            }
+            return lifecycleOwner == this;
+        }
+    }
+
+    private boolean requireLifecycleOwner(
+            String actionName) {
+        if (canManageGlobalServers()) {
+            return true;
+        }
+        Msg.showError(
+            getClass(), null, "GhidraMCP",
+            actionName + " was refused because this tool "
+                + "window does not own the shared server lifecycle.");
+        updateMenuActionStates();
+        return false;
     }
 
     private void createMenuActions() {
         startServerAction = new DockingAction("Start Server", getName()) {
             @Override
             public void actionPerformed(ActionContext context) {
+                if (!claimLifecycleOwnershipForStart()) {
+                    requireLifecycleOwner("Start Server");
+                    return;
+                }
                 Options opts = tool.getOptions(OPTION_CATEGORY_NAME);
-                refreshNamingPolicyFromOptions();
-                boolean uds = opts.getBoolean(UDS_ENABLED_OPTION, DEFAULT_UDS_ENABLED);
                 boolean tcp = opts.getBoolean(TCP_ENABLED_OPTION, DEFAULT_TCP_ENABLED);
-                StringBuilder started = new StringBuilder();
-                if (uds && !ServerManager.getInstance().isRunning()) {
-                    try {
-                        ServerManager.getInstance().registerTool(tool, null);
-                        started.append("UDS: ").append(ServerManager.getInstance().getSocketPath());
-                    } catch (IOException e) {
-                        Msg.showError(getClass(), null, "GhidraMCP", "Failed to start UDS server: " + e.getMessage());
+                ServerPortPolicy.Selection selection = null;
+                try {
+                    if (tcp) {
+                        selection =
+                            resolveTcpPortSelection(opts);
                     }
+                } catch (IOException e) {
+                    Msg.showError(
+                        getClass(), null, "GhidraMCP",
+                        "Server configuration is invalid; no transport "
+                            + "was changed.\n" + e.getMessage());
+                    return;
                 }
-                if (tcp && !isServerRunning()) {
-                    try {
-                        startServer();
-                        ownsServer = true;
-                        if (started.length() > 0) started.append("\n");
-                        started.append("TCP: port ").append(opts.getInt(PORT_OPTION_NAME, DEFAULT_PORT));
-                    } catch (IOException e) {
-                        Msg.showError(getClass(), null, "GhidraMCP", "Failed to start TCP server: " + e.getMessage());
-                    }
-                }
-                updateMenuActionStates();
-                if (started.length() > 0) {
-                    Msg.showInfo(getClass(), null, "GhidraMCP", "Server started.\n" + started);
-                }
+                startConfiguredServers(opts, selection);
             }
         };
         startServerAction.setMenuBarData(new MenuData(new String[]{"Tools", "GhidraMCP", "Start Server"}));
@@ -526,8 +699,16 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
         stopServerAction = new DockingAction("Stop Server", getName()) {
             @Override
             public void actionPerformed(ActionContext context) {
-                stopServer();
-                ServerManager.getInstance().stopUdsServer();
+                if (!requireLifecycleOwner("Stop Server")) {
+                    return;
+                }
+                synchronized (SERVER_LIFECYCLE_LOCK) {
+                    if (!requireLifecycleOwner("Stop Server")) {
+                        return;
+                    }
+                    stopServer();
+                    ServerManager.getInstance().stopUdsServer();
+                }
                 updateMenuActionStates();
                 Msg.showInfo(getClass(), null, "GhidraMCP", "All servers stopped.");
             }
@@ -537,11 +718,40 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
         restartServerAction = new DockingAction("Restart Server", getName()) {
             @Override
             public void actionPerformed(ActionContext context) {
-                // Stop everything
-                stopServer();
-                ServerManager.getInstance().stopUdsServer();
-                // Re-start based on current config
-                startServerAction.actionPerformed(context);
+                if (!requireLifecycleOwner("Restart Server")) {
+                    return;
+                }
+                Options opts = tool.getOptions(OPTION_CATEGORY_NAME);
+                boolean tcp =
+                    opts.getBoolean(
+                        TCP_ENABLED_OPTION, DEFAULT_TCP_ENABLED);
+                ServerPortPolicy.Selection selection = null;
+                // Validate the complete configuration before disrupting either
+                // listener. In particular, a present-but-blank strict JVM
+                // property must not turn a harmless restart click into a
+                // server outage followed by fallback to the persisted option.
+                try {
+                    if (tcp) {
+                        selection =
+                            resolveTcpPortSelection(opts);
+                    }
+                } catch (IOException e) {
+                    Msg.showError(
+                        getClass(), null, "GhidraMCP",
+                        "Server configuration is invalid; existing servers "
+                            + "were left running.\n" + e.getMessage());
+                    return;
+                }
+                synchronized (SERVER_LIFECYCLE_LOCK) {
+                    if (!requireLifecycleOwner("Restart Server")) {
+                        return;
+                    }
+                    // Stop everything
+                    stopServer();
+                    ServerManager.getInstance().stopUdsServer();
+                    // Re-start based on the already-validated config
+                    startConfiguredServers(opts, selection);
+                }
             }
         };
         restartServerAction.setMenuBarData(new MenuData(new String[]{"Tools", "GhidraMCP", "Restart Server"}));
@@ -550,14 +760,29 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
             @Override
             public void actionPerformed(ActionContext context) {
                 Options opts = tool.getOptions(OPTION_CATEGORY_NAME);
-                int port = opts.getInt(PORT_OPTION_NAME, DEFAULT_PORT);
                 boolean udsRunning = ServerManager.getInstance().isRunning();
                 String udsStatus = udsRunning
                     ? "Running (" + ServerManager.getInstance().getSocketPath() + ")"
                     : "Disabled";
-                String tcpStatus = isServerRunning()
-                    ? "Running (port " + port + ")"
-                    : "Disabled";
+                String tcpStatus;
+                try {
+                    ServerPortPolicy.Selection selection =
+                        resolveTcpPortSelection(opts);
+                    int actualPort = ServerManager.getInstance()
+                        .getBoundTcpPort();
+                    tcpStatus = isServerRunning()
+                        ? "Running (port " +
+                            (actualPort > 0
+                                ? actualPort
+                                : selection.port()) +
+                            "; " + selection.source() + ")"
+                        : "Disabled (configured " +
+                            selection.port() + "; " +
+                            selection.source() + ")";
+                } catch (IOException e) {
+                    tcpStatus = "Invalid configuration (" +
+                        e.getMessage() + ")";
+                }
                 String message = "GhidraMCP Server Status\n\n" +
                     "UDS: " + udsStatus + "\n" +
                     "TCP: " + tcpStatus + "\n" +
@@ -577,27 +802,113 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
         updateMenuActionStates();
     }
 
+    private void startConfiguredServers(
+            Options options,
+            ServerPortPolicy.Selection tcpSelection) {
+        synchronized (SERVER_LIFECYCLE_LOCK) {
+        if (!canManageGlobalServers()) {
+            requireLifecycleOwner("Start Server");
+            return;
+        }
+        refreshNamingPolicyFromOptions();
+        boolean uds = options.getBoolean(
+            UDS_ENABLED_OPTION, DEFAULT_UDS_ENABLED);
+        boolean tcp = options.getBoolean(
+            TCP_ENABLED_OPTION, DEFAULT_TCP_ENABLED);
+        StringBuilder started = new StringBuilder();
+        if (uds && !ServerManager.getInstance().isRunning()) {
+            try {
+                ServerManager.getInstance().registerTool(tool, null);
+                started.append("UDS: ")
+                    .append(
+                        ServerManager.getInstance()
+                            .getSocketPath());
+            } catch (IOException e) {
+                Msg.showError(
+                    getClass(), null, "GhidraMCP",
+                    "Failed to start UDS server: " +
+                        e.getMessage());
+            }
+        }
+        if (tcp && !isServerRunning()) {
+            if (tcpSelection == null) {
+                Msg.showError(
+                    getClass(), null, "GhidraMCP",
+                    "TCP start was refused because no validated "
+                        + "port selection was supplied.");
+            } else {
+                try {
+                    startServer(tcpSelection);
+                    if (started.length() > 0) {
+                        started.append("\n");
+                    }
+                    int actualPort =
+                        ServerManager.getInstance()
+                            .getBoundTcpPort();
+                    started.append("TCP: port ")
+                        .append(
+                            actualPort > 0
+                                ? actualPort
+                                : tcpSelection.port())
+                        .append(" (")
+                        .append(tcpSelection.source())
+                        .append(")");
+                } catch (IOException e) {
+                    Msg.showError(
+                        getClass(), null, "GhidraMCP",
+                        "Failed to start TCP server: " +
+                            e.getMessage());
+                }
+            }
+        }
+        updateMenuActionStates();
+        if (started.length() > 0) {
+            Msg.showInfo(
+                getClass(), null, "GhidraMCP",
+                "Server started.\n" + started);
+        }
+        }
+    }
+
+    private ServerPortPolicy.Selection resolveTcpPortSelection(
+            Options options) throws IOException {
+        try {
+            return ServerPortPolicy.resolve(
+                System.getProperty(PORT_PROPERTY_NAME),
+                options.getInt(
+                    PORT_OPTION_NAME, DEFAULT_PORT));
+        } catch (IllegalArgumentException e) {
+            throw new IOException(
+                "Invalid GhidraMCP TCP port configuration: " +
+                    e.getMessage(), e);
+        }
+    }
+
     private void startServer() throws IOException {
         // Read the configured port
         Options options = tool.getOptions(OPTION_CATEGORY_NAME);
         refreshNamingPolicyFromOptions();
-        int port = options.getInt(PORT_OPTION_NAME, DEFAULT_PORT);
+        ServerPortPolicy.Selection portSelection =
+            resolveTcpPortSelection(options);
+        startServer(portSelection);
+    }
+
+    private void startServer(
+            ServerPortPolicy.Selection portSelection)
+            throws IOException {
+        if (!canManageGlobalServers()) {
+            throw new IOException(
+                "This tool window does not own the shared "
+                    + "server lifecycle");
+        }
+        int port = portSelection.port();
+        int fallbackEnd = ServerPortPolicy.fallbackEnd(
+            portSelection, TCP_PORT_FALLBACK_RANGE);
 
         // Stop existing server if running (e.g., if plugin is reloaded)
         if (server != null) {
             Msg.info(this, "Stopping existing HTTP server before starting new one.");
-            try {
-                server.stop(0);
-                // Give the server time to fully stop and release all resources
-                Thread.sleep(500);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                Msg.warn(this, "Interrupted while waiting for server to stop");
-            }
-            server = null;
-            // Reset bound-port advertisement before re-binding so a transient
-            // window between stop and bind doesn't expose the stale value.
-            ServerManager.getInstance().setBoundTcpPort(-1);
+            stopServer();
         }
 
         // Create new server. If the configured port is in use (multiple
@@ -607,15 +918,19 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
         // can surface it to the bridge.
         java.net.BindException lastBindException = null;
         int boundPort = -1;
-        for (int candidate = port; candidate < port + TCP_PORT_FALLBACK_RANGE; candidate++) {
+        HttpServer candidateServer = null;
+        for (int candidate = port;
+                candidate <= fallbackEnd; candidate++) {
             try {
-                server = HttpServer.create(new InetSocketAddress("127.0.0.1", candidate), 0);
+                candidateServer = HttpServer.create(
+                    new InetSocketAddress(
+                        "127.0.0.1", candidate), 0);
                 boundPort = candidate;
                 if (candidate == port) {
                     Msg.info(this, "HTTP server created successfully on 127.0.0.1:" + candidate);
                 } else {
                     Msg.warn(this, "Port " + port + " was in use; HTTP server bound to fallback port "
-                        + candidate + " (range " + port + "-" + (port + TCP_PORT_FALLBACK_RANGE - 1)
+                        + candidate + " (range " + port + "-" + fallbackEnd
                         + "). The bridge discovers this port via /mcp/instance_info.");
                 }
                 break;
@@ -627,14 +942,26 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
                 throw new IOException("Server context creation failed", e);
             }
         }
-        if (server == null) {
-            Msg.error(this, "All ports in range " + port + "-" + (port + TCP_PORT_FALLBACK_RANGE - 1)
-                + " are in use. Either too many Ghidra instances are running, or another process "
-                + "is squatting on this range. Change Server Port in Tool Options to a free range.");
-            throw lastBindException;
+        if (candidateServer == null) {
+            if (portSelection.strict()) {
+                Msg.error(this, "Explicit " + PORT_PROPERTY_NAME +
+                    " port " + port +
+                    " is unavailable. Strict process overrides never fall back.");
+            } else {
+                Msg.error(this, "All ports in range " + port + "-" + fallbackEnd
+                    + " are in use. Either too many Ghidra instances are running, or another process "
+                    + "is squatting on this range. Change Server Port in Tool Options to a free range.");
+            }
+            if (lastBindException != null) {
+                throw lastBindException;
+            }
+            throw new IOException(
+                "No TCP port could be bound for " +
+                    portSelection.source());
         }
-        ServerManager.getInstance().setBoundTcpPort(boundPort);
-
+        boolean candidatePublished = false;
+        ExecutorService candidateExecutor = null;
+        try {
         // ==========================================================================
         // SHARED ENDPOINTS — Annotation-driven registration via AnnotationScanner
         // Discovers @McpTool-annotated methods on service instances via reflection
@@ -647,7 +974,7 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
             emulationService, debuggerService, promptPolicyService);
 
         for (EndpointDef ep : scanner.getEndpoints()) {
-            server.createContext(ep.path(), safeHandler(exchange -> {
+            candidateServer.createContext(ep.path(), safeHandler(exchange -> {
                 Map<String, String> query = parseQueryParams(exchange);
                 Map<String, Object> body = "POST".equalsIgnoreCase(exchange.getRequestMethod())
                     ? parseJsonParams(exchange) : Map.of();
@@ -660,18 +987,19 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
                 }
             }));
         }
-        // Reflect the live count so /get_version.endpoint_count matches
-        // what /mcp/schema actually serves. Previously a hardcoded constant
-        // that drifted as services added new @McpTool methods.
-        VersionInfo.setEndpointCount(scanner.getEndpoints().size());
+        // Schema metadata begins with annotated GUI routes. Direct contexts
+        // add themselves only through registerSchemaGuiRoute(), whose
+        // allowlist is the source of truth for the dynamic MCP surface.
+        List<AnnotationScanner.ToolDescriptor> guiDirectSchemaDescriptors =
+            new ArrayList<>();
+        AtomicReference<String> schemaJson = new AtomicReference<>();
 
         // ==========================================================================
         // SCHEMA ENDPOINT — Serves machine-readable API metadata
         // ==========================================================================
 
-        String schemaJson = scanner.generateSchema();
-        server.createContext("/mcp/schema", safeHandler(exchange -> {
-            sendResponse(exchange, schemaJson);
+        candidateServer.createContext("/mcp/schema", safeHandler(exchange -> {
+            sendResponse(exchange, schemaJson.get());
         }));
 
         // ==========================================================================
@@ -682,7 +1010,7 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
         // which port without already having to be connected. The body is the
         // same JSON the UDS handler emits via ServerManager.
         // ==========================================================================
-        server.createContext("/mcp/instance_info", safeHandler(exchange -> {
+        candidateServer.createContext("/mcp/instance_info", safeHandler(exchange -> {
             try {
                 String json = ServerManager.getInstance().buildInstanceInfoJson();
                 sendResponse(exchange, json);
@@ -697,7 +1025,7 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
         // memory. Used by the dashboard to show a "server is struggling" badge
         // and by regression tests to assert healthy baselines.
         // ==========================================================================
-        server.createContext("/mcp/health", safeHandler(exchange -> {
+        registerSchemaGuiRoute(candidateServer, guiDirectSchemaDescriptors, "/mcp/health", safeHandler(exchange -> {
             int active = activeRequests.get();
             long uptimeSec = (System.currentTimeMillis() - serverStartMillis) / 1000L;
             Runtime rt = Runtime.getRuntime();
@@ -742,11 +1070,11 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
         // INFRASTRUCTURE ENDPOINTS (not in service layer)
         // ==========================================================================
 
-        server.createContext("/check_connection", safeHandler(exchange -> {
+        registerSchemaGuiRoute(candidateServer, guiDirectSchemaDescriptors, "/check_connection", safeHandler(exchange -> {
             sendResponse(exchange, checkConnection());
         }));
 
-        server.createContext("/get_version", safeHandler(exchange -> {
+        registerSchemaGuiRoute(candidateServer, guiDirectSchemaDescriptors, "/get_version", safeHandler(exchange -> {
             sendResponse(exchange, getVersion());
         }));
 
@@ -754,11 +1082,11 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
         // GUI-ONLY ENDPOINTS (require PluginTool/CodeBrowser/Swing context)
         // ==========================================================================
 
-        server.createContext("/get_current_address", safeHandler(exchange -> {
+        registerSchemaGuiRoute(candidateServer, guiDirectSchemaDescriptors, "/get_current_address", safeHandler(exchange -> {
             sendResponse(exchange, getCurrentAddress());
         }));
 
-        server.createContext("/get_current_function", safeHandler(exchange -> {
+        registerSchemaGuiRoute(candidateServer, guiDirectSchemaDescriptors, "/get_current_function", safeHandler(exchange -> {
             sendResponse(exchange, getCurrentFunction());
         }));
 
@@ -769,7 +1097,7 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
         // listing, or an empty-selection payload when nothing is
         // highlighted. GUI-only (no equivalent on the headless server
         // — selection is a UI concept that has no meaning there).
-        server.createContext("/get_current_selection", safeHandler(exchange -> {
+        registerSchemaGuiRoute(candidateServer, guiDirectSchemaDescriptors, "/get_current_selection", safeHandler(exchange -> {
             sendResponse(exchange, getCurrentSelection());
         }));
 
@@ -784,7 +1112,7 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
         //
         // Body: { "path": <.gpr or project dir>, "headless": true|false,
         //         "program": "<DomainFile path to launch in CodeBrowser>" }
-        server.createContext("/open_project", safeHandler(exchange -> {
+        candidateServer.createContext("/open_project", safeHandler(exchange -> {
             Map<String, Object> params = parseJsonParams(exchange);
             String projectPath = params.get("path") != null ? params.get("path").toString() : null;
             boolean headless = params.get("headless") == null
@@ -794,7 +1122,7 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
         }));
 
         // GET_DATA_TYPE_SIZE - Get the size in bytes of a data type (not yet in service layer)
-        server.createContext("/get_data_type_size", safeHandler(exchange -> {
+        registerSchemaGuiRoute(candidateServer, guiDirectSchemaDescriptors, "/get_data_type_size", safeHandler(exchange -> {
             Map<String, String> qparams = parseQueryParams(exchange);
             String typeName = qparams.get("type_name");
 
@@ -828,9 +1156,23 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
         }));
 
         // BATCH_SET_VARIABLE_TYPES - Set types for multiple variables (uses local optimized method)
-        server.createContext("/batch_set_variable_types", safeHandler(exchange -> {
+        registerSchemaGuiRoute(candidateServer, guiDirectSchemaDescriptors, "/batch_set_variable_types", safeHandler(exchange -> {
             try {
                 Map<String, Object> params = parseJsonParams(exchange);
+                if (rejectUnsupportedDirectGuiDryRun(
+                        exchange, params, "batch_set_variable_types")) {
+                    return;
+                }
+                String programName = params.get("program") != null
+                    ? params.get("program").toString().trim()
+                    : null;
+                ExactOpenProgramResolver.Selection programSelection =
+                    resolveExactOpenGuiProgram(programName);
+                if (programSelection.hasError()) {
+                    sendResponse(exchange, programSelection.errorJson());
+                    return;
+                }
+                programName = programSelection.canonicalSelector();
                 String functionAddress = (String) params.get("function_address");
 
                 // Handle variable_types as either Map or String (JSON parsing variation)
@@ -851,7 +1193,13 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
                 }
 
                 // Use optimized method
-                String result = batchSetVariableTypesOptimized(functionAddress, variableTypes);
+                String result;
+                try (AutoCloseable exactProgramPin =
+                        programProvider.pinExactProgram(
+                            programSelection.program())) {
+                    result = batchSetVariableTypesOptimized(
+                        functionAddress, variableTypes, programName);
+                }
                 sendResponse(exchange, result);
             } catch (Exception e) {
                 // Catch any exceptions to prevent connection aborts
@@ -861,7 +1209,7 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
             }
         }));
 
-        server.createContext("/exit_ghidra", safeHandler(exchange -> {
+        candidateServer.createContext("/exit_ghidra", safeHandler(exchange -> {
             try {
                 promptPolicyService.enableFor("exit_ghidra", 30);
                 Map<String, Object> saveResult = saveEverythingBeforeExit();
@@ -890,7 +1238,7 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
 
         // --- Project Status (4 endpoints) ---
 
-        server.createContext("/server/connect", safeHandler(exchange -> {
+        candidateServer.createContext("/server/connect", safeHandler(exchange -> {
             Project project = tool.getProject();
             if (project == null) {
                 sendResponse(exchange, "{\"error\": \"No project open in Ghidra\"}");
@@ -903,15 +1251,15 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
                 "\"message\": \"GUI plugin uses the open Ghidra project directly. No separate connection needed.\"}");
         }));
 
-        server.createContext("/server/disconnect", safeHandler(exchange -> {
+        candidateServer.createContext("/server/disconnect", safeHandler(exchange -> {
             sendResponse(exchange, "{\"status\": \"ok\", \"message\": \"GUI plugin uses the open project. No disconnect needed.\"}");
         }));
 
-        server.createContext("/server/status", safeHandler(exchange -> {
+        candidateServer.createContext("/server/status", safeHandler(exchange -> {
             sendResponse(exchange, getProjectStatusJson());
         }));
 
-        server.createContext("/server/repositories", safeHandler(exchange -> {
+        candidateServer.createContext("/server/repositories", safeHandler(exchange -> {
             Project project = tool.getProject();
             if (project == null) {
                 sendResponse(exchange, "{\"error\": \"No project open\"}");
@@ -923,7 +1271,7 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
 
         // --- Repository Browsing (3 endpoints) ---
 
-        server.createContext("/server/repository/files", safeHandler(exchange -> {
+        candidateServer.createContext("/server/repository/files", safeHandler(exchange -> {
             Map<String, String> params = parseQueryParams(exchange);
             String folderPath = params.get("path");
             if (folderPath == null) folderPath = params.get("folder");
@@ -931,7 +1279,7 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
             sendResponse(exchange, listProjectFilesJson(folderPath));
         }));
 
-        server.createContext("/server/repository/file", safeHandler(exchange -> {
+        candidateServer.createContext("/server/repository/file", safeHandler(exchange -> {
             Map<String, String> params = parseQueryParams(exchange);
             String filePath = params.get("path");
             if (filePath == null) {
@@ -941,20 +1289,20 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
             sendResponse(exchange, getProjectFileInfoJson(filePath));
         }));
 
-        server.createContext("/server/repository/create", safeHandler(exchange -> {
+        candidateServer.createContext("/server/repository/create", safeHandler(exchange -> {
             sendResponse(exchange, "{\"error\": \"Repository creation not available in GUI mode. Use Ghidra's Project Manager or headless mode.\"}");
         }));
 
         // --- Version Control Operations (4 endpoints) ---
 
-        server.createContext("/server/version_control/checkout", safeHandler(exchange -> {
+        candidateServer.createContext("/server/version_control/checkout", safeHandler(exchange -> {
             Map<String, Object> params = parseJsonParams(exchange);
             String filePath = params.get("path") != null ? params.get("path").toString() : null;
             boolean exclusive = Boolean.parseBoolean(params.getOrDefault("exclusive", "true").toString());
             sendResponse(exchange, checkoutProjectFile(filePath, exclusive));
         }));
 
-        server.createContext("/server/version_control/checkin", safeHandler(exchange -> {
+        candidateServer.createContext("/server/version_control/checkin", safeHandler(exchange -> {
             Map<String, Object> params = parseJsonParams(exchange);
             String filePath = params.get("path") != null ? params.get("path").toString() : null;
             String comment = params.getOrDefault("comment", "Checked in via GhidraMCP").toString();
@@ -962,14 +1310,14 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
             sendResponse(exchange, checkinProjectFile(filePath, comment, keepCheckedOut));
         }));
 
-        server.createContext("/server/version_control/undo_checkout", safeHandler(exchange -> {
+        candidateServer.createContext("/server/version_control/undo_checkout", safeHandler(exchange -> {
             Map<String, Object> params = parseJsonParams(exchange);
             String filePath = params.get("path") != null ? params.get("path").toString() : null;
             boolean keep = Boolean.parseBoolean(params.getOrDefault("keep", "false").toString());
             sendResponse(exchange, undoCheckoutProjectFile(filePath, keep));
         }));
 
-        server.createContext("/server/version_control/add", safeHandler(exchange -> {
+        candidateServer.createContext("/server/version_control/add", safeHandler(exchange -> {
             Map<String, Object> params = parseJsonParams(exchange);
             String filePath = params.get("path") != null ? params.get("path").toString() : null;
             String comment = params.getOrDefault("comment", "Added via GhidraMCP").toString();
@@ -978,13 +1326,13 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
 
         // --- Version History & Checkouts (2 endpoints) ---
 
-        server.createContext("/server/version_history", safeHandler(exchange -> {
+        candidateServer.createContext("/server/version_history", safeHandler(exchange -> {
             Map<String, String> params = parseQueryParams(exchange);
             String filePath = params.get("path");
             sendResponse(exchange, getProjectFileVersionHistory(filePath));
         }));
 
-        server.createContext("/server/checkouts", safeHandler(exchange -> {
+        candidateServer.createContext("/server/checkouts", safeHandler(exchange -> {
             Map<String, String> params = parseQueryParams(exchange);
             String folderPath = params.get("path");
             if (folderPath == null) folderPath = "/";
@@ -993,23 +1341,23 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
 
         // --- Admin Operations (3 endpoints) ---
 
-        server.createContext("/server/admin/terminate_checkout", safeHandler(exchange -> {
+        candidateServer.createContext("/server/admin/terminate_checkout", safeHandler(exchange -> {
             Map<String, Object> params = parseJsonParams(exchange);
             String filePath = params.get("path") != null ? params.get("path").toString() : null;
             sendResponse(exchange, terminateFileCheckout(filePath));
         }));
 
-        server.createContext("/server/admin/terminate_all_checkouts", safeHandler(exchange -> {
+        candidateServer.createContext("/server/admin/terminate_all_checkouts", safeHandler(exchange -> {
             Map<String, Object> params = parseJsonParams(exchange);
             String folderPath = params.get("path") != null ? params.get("path").toString() : "/";
             sendResponse(exchange, terminateAllCheckouts(folderPath));
         }));
 
-        server.createContext("/server/admin/users", safeHandler(exchange -> {
+        candidateServer.createContext("/server/admin/users", safeHandler(exchange -> {
             sendResponse(exchange, "{\"error\": \"User listing requires headless mode with direct server connection.\"}");
         }));
 
-        server.createContext("/server/admin/set_permissions", safeHandler(exchange -> {
+        candidateServer.createContext("/server/admin/set_permissions", safeHandler(exchange -> {
             sendResponse(exchange, "{\"error\": \"Permission management requires headless mode with direct server connection.\"}");
         }));
 
@@ -1018,38 +1366,50 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
         // FrontEnd-level operations for project and tool management
         // ==========================================================================
 
-        server.createContext("/project/info", safeHandler(exchange -> {
+        registerSchemaGuiRoute(candidateServer, guiDirectSchemaDescriptors, "/project/info", safeHandler(exchange -> {
             sendResponse(exchange, getProjectInfo());
         }));
 
-        server.createContext("/tool/running_tools", safeHandler(exchange -> {
+        registerSchemaGuiRoute(candidateServer, guiDirectSchemaDescriptors, "/tool/running_tools", safeHandler(exchange -> {
             sendResponse(exchange, getRunningTools());
         }));
 
-        server.createContext("/tool/launch_codebrowser", safeHandler(exchange -> {
+        registerSchemaGuiRoute(candidateServer, guiDirectSchemaDescriptors, "/tool/launch_codebrowser", safeHandler(exchange -> {
             Map<String, Object> params = parseJsonParams(exchange);
             String filePath = params.get("path") != null ? params.get("path").toString() : null;
             sendResponse(exchange, launchCodeBrowser(filePath));
         }));
 
-        server.createContext("/tool/goto_address", safeHandler(exchange -> {
+        registerSchemaGuiRoute(candidateServer, guiDirectSchemaDescriptors, "/tool/goto_address", safeHandler(exchange -> {
             Map<String, Object> params = parseJsonParams(exchange);
             String address = params.get("address") != null ? params.get("address").toString() : null;
             sendResponse(exchange, gotoAddress(address));
         }));
 
-        server.createContext("/batch_apply_documentation", safeHandler(exchange -> {
+        registerSchemaGuiRoute(candidateServer, guiDirectSchemaDescriptors, "/batch_apply_documentation", safeHandler(exchange -> {
             Map<String, Object> params = parseJsonParams(exchange);
+            if (rejectUnsupportedDirectGuiDryRun(
+                    exchange, params, "batch_apply_documentation")) {
+                return;
+            }
             sendResponse(exchange, batchApplyDocumentation(params));
         }));
 
-        server.createContext("/server/authenticate", safeHandler(exchange -> {
+        candidateServer.createContext("/server/authenticate", safeHandler(exchange -> {
             Map<String, Object> params = parseJsonParams(exchange);
             String username = params.get("username") != null ? params.get("username").toString() : null;
             String password = params.get("password") != null ? params.get("password").toString() : null;
             sendResponse(exchange, authenticateServer(username, password));
         }));
 
+        // Freeze the published schema only after every allowlisted direct
+        // route has registered. Privileged direct routes above remain HTTP
+        // contexts but are intentionally absent from this MCP tool catalog.
+        List<AnnotationScanner.ToolDescriptor> liveGuiSchemaDescriptors =
+            composeGuiSchemaDescriptors(scanner.getDescriptors(),
+                guiDirectSchemaDescriptors);
+        VersionInfo.setEndpointCount(liveGuiSchemaDescriptors.size());
+        schemaJson.set(AnnotationScanner.generateSchema(liveGuiSchemaDescriptors));
 
         // Use a fixed thread pool instead of the default single-thread handler.
         //
@@ -1074,7 +1434,7 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
         // read-only in flight, 1 slot in reserve so Ghidra's internal tasks
         // can always slot in. Still faster than single-threaded (read-only
         // endpoints don't block) but safe for EDT saturation.
-        ExecutorService httpExecutor = Executors.newFixedThreadPool(3, new ThreadFactory() {
+        candidateExecutor = Executors.newFixedThreadPool(3, new ThreadFactory() {
             private final AtomicInteger n = new AtomicInteger(1);
             @Override
             public Thread newThread(Runnable r) {
@@ -1083,17 +1443,49 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
                 return t;
             }
         });
-        server.setExecutor(httpExecutor);
-        httpExecutorRef = httpExecutor;
-        new Thread(() -> {
+        final ExecutorService httpExecutor =
+            candidateExecutor;
+        final HttpServer serverToStart = candidateServer;
+        serverToStart.setExecutor(httpExecutor);
+        tcpRoutesAccepting = true;
+        // HttpServer.start() is non-blocking. Starting synchronously keeps
+        // this exact generation inside the lifecycle transaction and
+        // prevents an old startup thread from touching a survivor's
+        // mutable static server reference.
+        serverToStart.start();
+        GhidraMCPPlugin.server = serverToStart;
+        GhidraMCPPlugin.httpExecutorRef =
+            httpExecutor;
+        ServerManager.getInstance()
+            .setBoundTcpPort(boundPort);
+        ownsServer = true;
+        Msg.info(this,
+            "GhidraMCP HTTP server started on port " + boundPort +
+                " (thread pool size 3)");
+        candidatePublished = true;
+        } catch (RuntimeException e) {
+            throw new IOException(
+                "Failed to configure or start HTTP server on port " +
+                    boundPort, e);
+        } finally {
+            if (!candidatePublished) {
+            tcpRoutesAccepting = false;
             try {
-                server.start();
-                Msg.info(this, "GhidraMCP HTTP server started on port " + port + " (thread pool size 3)");
-            } catch (Exception e) {
-                Msg.error(this, "Failed to start HTTP server on port " + port + ". Port might be in use.", e);
-                server = null; // Ensure server isn't considered running
+                candidateServer.stop(0);
+            } catch (RuntimeException ignored) {
+                // Candidate never became the published live generation.
             }
-        }, "GhidraMCP-HTTP-Server").start();
+            if (candidateExecutor != null) {
+                candidateExecutor.shutdownNow();
+            }
+            if (GhidraMCPPlugin.server == candidateServer) {
+                GhidraMCPPlugin.server = null;
+                GhidraMCPPlugin.httpExecutorRef = null;
+                ServerManager.getInstance().setBoundTcpPort(-1);
+            }
+            ownsServer = false;
+            }
+        }
     }
 
     // ----------------------------------------------------------------------------------
@@ -1912,6 +2304,26 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
     }
 
     /**
+     * Direct GUI routes bypass AnnotationScanner's transaction rollback.
+     * Refuse dry_run at the handler boundary so a manual query or stale client
+     * can never turn a promised preview into persistent writes.
+     */
+    private boolean rejectUnsupportedDirectGuiDryRun(
+            HttpExchange exchange, Map<String, Object> body, String route)
+            throws IOException {
+        Map<String, String> query = parseQueryParams(exchange);
+        if (!DirectGuiRoutePolicy.mustRejectDryRun(body, query)) {
+            return false;
+        }
+        sendResponse(exchange,
+            "{\"error\": \"dry_run is unsupported or invalid for direct GUI route "
+                + escapeJson(route)
+                + "; no changes were applied\", "
+                + "\"dry_run\": true, \"applied\": false}");
+        return true;
+    }
+
+    /**
      * Convert Object (potentially List<Object>) to List<Map<String, String>>.
      * Delegates to JsonHelper.toMapStringList for Gson compatibility.
      */
@@ -2220,7 +2632,13 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
             long startNanos = System.nanoTime();
             String path = exchange.getRequestURI().getPath();
             activeRequests.incrementAndGet();
+            ownedTcpActiveRequests.incrementAndGet();
             try {
+                if (!tcpRoutesAccepting) {
+                    sendResponse(exchange,
+                        "{\"error\": \"This TCP server generation is shutting down.\"}");
+                    return;
+                }
                 if (!isAuthExempt(path)) {
                     com.xebyte.core.SecurityConfig sec = com.xebyte.core.SecurityConfig.getInstance();
                     // Anti-CSRF / DNS-rebinding: reject cross-origin browser
@@ -2280,6 +2698,12 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
                 }
             } finally {
                 activeRequests.decrementAndGet();
+                int remainingOwnedRequests =
+                    ownedTcpActiveRequests.decrementAndGet();
+                if (remainingOwnedRequests == 0 &&
+                        providerReleasePending.get()) {
+                    releaseProgramProviderOnce();
+                }
                 long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L;
                 if (elapsedMs >= SLOW_HANDLER_WARN_MS) {
                     String query = exchange.getRequestURI().getRawQuery();
@@ -2295,6 +2719,21 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
                 }
             }
         };
+    }
+
+    private void releaseProgramProviderOnce() {
+        if (!providerReleasePending.get() ||
+                !providerReleaseStarted.compareAndSet(
+                    false, true)) {
+            return;
+        }
+        try {
+            programProvider.releaseAll();
+        } catch (Exception e) {
+            Msg.warn(this,
+                "GhidraMCP: releaseAll on dispose: " +
+                    e.getMessage());
+        }
     }
 
     private void sendResponse(HttpExchange exchange, String response) throws IOException {
@@ -2997,6 +3436,15 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
         return commentService.batchSetComments(functionAddress, decompilerComments, disassemblyComments, plateComment).toJson();
     }
 
+    private String batchSetComments(String functionAddress,
+                                    List<Map<String, String>> decompilerComments,
+                                    List<Map<String, String>> disassemblyComments,
+                                    String plateComment, String programName) {
+        return commentService.batchSetComments(
+            functionAddress, decompilerComments, disassemblyComments,
+            plateComment, programName).toJson();
+    }
+
     private String clearFunctionComments(String functionAddress, boolean clearPlate, boolean clearPre, boolean clearEol) {
         return commentService.clearFunctionComments(functionAddress, clearPlate, clearPre, clearEol).toJson();
     }
@@ -3048,6 +3496,12 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
         return analysisService.analyzeFunctionCompleteness(functionAddress, compact).toJson();
     }
 
+    private String analyzeFunctionCompleteness(String functionAddress, boolean compact,
+                                               String programName) {
+        return analysisService.analyzeFunctionCompleteness(
+            functionAddress, compact, programName).toJson();
+    }
+
     /**
      * v4.0.0: Apply all documentation to a function in a single call.
      * Orchestrates: goto -> rename -> prototype -> variable types -> variable renames -> comments -> score.
@@ -3057,6 +3511,29 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
      */
     @SuppressWarnings("unchecked")
     private String batchApplyDocumentation(Map<String, Object> params) {
+        String programName = params.get("program") != null
+            ? params.get("program").toString().trim()
+            : null;
+        ExactOpenProgramResolver.Selection programSelection =
+            resolveExactOpenGuiProgram(programName);
+        if (programSelection.hasError()) {
+            return programSelection.errorJson();
+        }
+        programName = programSelection.canonicalSelector();
+        try (AutoCloseable exactProgramPin =
+                programProvider.pinExactProgram(programSelection.program())) {
+            return batchApplyDocumentationForExactProgram(
+                params, programName);
+        }
+        catch (Exception e) {
+            return "{\"error\": \"Exact program scope failed: "
+                + ServiceUtils.escapeJson(e.getMessage()) + "\"}";
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private String batchApplyDocumentationForExactProgram(
+            Map<String, Object> params, String programName) {
         String address = params.get("address") != null ? params.get("address").toString() : null;
         if (address == null || address.trim().isEmpty()) {
             return "{\"error\": \"address parameter is required\"}";
@@ -3074,7 +3551,7 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
             if (!firstStep) sb.append(", ");
             firstStep = false;
             try {
-                String gotoResult = gotoAddress(address);
+                String gotoResult = gotoAddress(address, programName);
                 boolean gotoOk = gotoResult != null && !gotoResult.contains("\"error\"");
                 sb.append("\"goto\": {\"success\": ").append(gotoOk).append("}");
             } catch (Exception e) {
@@ -3089,7 +3566,7 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
             if (!firstStep) sb.append(", ");
             firstStep = false;
             try {
-                String renameResult = renameFunctionByAddress(address, name);
+                String renameResult = renameFunctionByAddress(address, name, programName);
                 boolean renameOk = renameResult != null && (renameResult.contains("Success") || renameResult.contains("Renamed"));
                 sb.append("\"rename\": {\"success\": ").append(renameOk);
                 if (!renameOk) {
@@ -3110,7 +3587,8 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
             firstStep = false;
             try {
                 String callingConvention = params.get("calling_convention") != null ? params.get("calling_convention").toString() : null;
-                com.xebyte.core.FunctionService.PrototypeResult protoResult = setFunctionPrototype(address, prototype, callingConvention);
+                com.xebyte.core.FunctionService.PrototypeResult protoResult =
+                    setFunctionPrototype(address, prototype, callingConvention, programName);
                 sb.append("\"prototype\": {\"success\": ").append(protoResult.isSuccess());
                 if (!protoResult.isSuccess()) {
                     sb.append(", \"error\": \"").append(com.xebyte.core.ServiceUtils.escapeJson(protoResult.getErrorMessage())).append("\"");
@@ -3133,7 +3611,8 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
             java.util.List<String> typeErrors = new java.util.ArrayList<>();
             for (Map.Entry<String, Object> entry : varTypes.entrySet()) {
                 try {
-                    String typeResult = setLocalVariableType(address, entry.getKey(), entry.getValue().toString());
+                    String typeResult = setLocalVariableType(
+                        address, entry.getKey(), entry.getValue().toString(), programName);
                     if (typeResult != null && (typeResult.contains("Success") || typeResult.contains("success") || typeResult.contains("Changed"))) {
                         setCount++;
                     } else {
@@ -3169,7 +3648,8 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
                 varRenames.put(entry.getKey(), entry.getValue().toString());
             }
             try {
-                String renameResult = batchRenameVariables(address, varRenames, true);
+                String renameResult = batchRenameVariables(
+                    address, varRenames, true, programName);
                 // batchRenameVariables returns JSON — pass through key fields
                 boolean renameOk = renameResult != null && renameResult.contains("\"success\": true");
                 sb.append("\"variable_renames\": {\"success\": ").append(renameOk);
@@ -3209,7 +3689,8 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
             if (!firstStep) sb.append(", ");
             firstStep = false;
             try {
-                String commentResult = batchSetComments(address, decompComments, disasmComments, plateComment);
+                String commentResult = batchSetComments(
+                    address, decompComments, disasmComments, plateComment, programName);
                 boolean commentOk = commentResult != null && commentResult.contains("\"success\": true");
                 sb.append("\"comments\": {\"success\": ").append(commentOk);
                 // Extract plate_comment_set from response
@@ -3248,7 +3729,8 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
         if (doScore) {
             try {
                 // Always use compact mode internally — AI already has workflow guidance in its prompt
-                String scoreResult = analyzeFunctionCompleteness(address, true);
+                String scoreResult = analyzeFunctionCompleteness(
+                    address, true, programName);
                 sb.append(", \"completeness\": ").append(scoreResult);
             } catch (Exception e) {
                 sb.append(", \"completeness\": {\"error\": \"").append(com.xebyte.core.ServiceUtils.escapeJson(e.getMessage())).append("\"}");
@@ -3291,17 +3773,22 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
      * the function ONCE and applies all type changes within that single decompilation,
      * avoiding the repeated decompilation timeout issues that plagued the previous approach.
      */
-    private String batchSetVariableTypesIndividual(String functionAddress, Map<String, String> variableTypes) {
+    private String batchSetVariableTypesIndividual(String functionAddress,
+                                                   Map<String, String> variableTypes,
+                                                   String programName) {
         // Delegate to the optimized batch method that decompiles once
         // This fixes the issue where each setLocalVariableType() call caused its own decompilation
-        return batchSetVariableTypesOptimized(functionAddress, variableTypes);
+        return batchSetVariableTypesOptimized(
+            functionAddress, variableTypes, programName);
     }
 
     /**
      * OPTIMIZED: Batch set variable types - simple wrapper that calls setLocalVariableType
      * sequentially with proper spacing to avoid thread issues
      */
-    private String batchSetVariableTypesOptimized(String functionAddress, Map<String, String> variableTypes) {
+    private String batchSetVariableTypesOptimized(String functionAddress,
+                                                  Map<String, String> variableTypes,
+                                                  String programName) {
         if (variableTypes == null || variableTypes.isEmpty()) {
             return "{\"success\": true, \"method\": \"optimized\", \"variables_typed\": 0, \"variables_failed\": 0}";
         }
@@ -3317,7 +3804,8 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
 
             try {
                 // Call the working setLocalVariableType method
-                String result = setLocalVariableType(functionAddress, varName, newType);
+                String result = setLocalVariableType(
+                    functionAddress, varName, newType, programName);
 
                 if (result.toLowerCase().contains("success")) {
                     variablesTyped.incrementAndGet();
@@ -3364,6 +3852,14 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
      */
     private String batchRenameVariables(String functionAddress, Map<String, String> variableRenames, boolean forceIndividual) {
         return functionService.batchRenameVariables(functionAddress, variableRenames, forceIndividual).toJson();
+    }
+
+    private String batchRenameVariables(String functionAddress,
+                                        Map<String, String> variableRenames,
+                                        boolean forceIndividual,
+                                        String programName) {
+        return functionService.batchRenameVariables(
+            functionAddress, variableRenames, forceIndividual, programName).toJson();
     }
 
     /**
@@ -4241,6 +4737,15 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
      * Finds the running CodeBrowser via ToolManager and uses GoToService.
      */
     private String gotoAddress(String addressStr) {
+        return gotoAddress(addressStr, null);
+    }
+
+    /**
+     * Navigate within a specifically selected program when supplied. The
+     * selected program must already be open in a CodeBrowser; this prevents a
+     * navigation request from silently falling back to another active program.
+     */
+    private String gotoAddress(String addressStr, String programName) {
         if (addressStr == null || addressStr.trim().isEmpty()) {
             return "{\"error\": \"address parameter is required\"}";
         }
@@ -4258,10 +4763,32 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
             }
 
             PluginTool codeBrowser = null;
-            for (PluginTool runningTool : tm.getRunningTools()) {
-                if (runningTool.getService(ghidra.app.services.ProgramManager.class) != null) {
-                    codeBrowser = runningTool;
-                    break;
+            ghidra.app.services.ProgramManager selectedProgramManager = null;
+            Program selectedProgram = null;
+            String requestedProgram = programName != null
+                ? programName.trim()
+                : "";
+            boolean explicitProgram = !requestedProgram.isEmpty();
+            if (explicitProgram) {
+                ExactOpenProgramResolver.Selection selection =
+                    resolveExactOpenGuiProgram(requestedProgram);
+                if (selection.hasError()) {
+                    return selection.errorJson();
+                }
+                selectedProgram = selection.program();
+                codeBrowser = selection.tool();
+                selectedProgramManager = selection.programManager();
+            }
+            else {
+                for (PluginTool runningTool : tm.getRunningTools()) {
+                    ghidra.app.services.ProgramManager candidateProgramManager =
+                        runningTool.getService(
+                            ghidra.app.services.ProgramManager.class);
+                    if (candidateProgramManager != null) {
+                        codeBrowser = runningTool;
+                        selectedProgramManager = candidateProgramManager;
+                        break;
+                    }
                 }
             }
 
@@ -4276,8 +4803,10 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
             }
 
             // Get the current program from the CodeBrowser
-            ghidra.app.services.ProgramManager pm = codeBrowser.getService(ghidra.app.services.ProgramManager.class);
-            Program program = pm.getCurrentProgram();
+            ghidra.app.services.ProgramManager pm = selectedProgramManager;
+            Program program = selectedProgram != null
+                ? selectedProgram
+                : pm.getCurrentProgram();
             if (program == null) {
                 return "{\"error\": \"No program open in CodeBrowser\"}";
             }
@@ -4291,8 +4820,13 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
             // Navigate on the EDT
             final GoToService gts = goToService;
             final Address targetAddr = addr;
+            final Program targetProgram = program;
+            final ghidra.app.services.ProgramManager targetProgramManager = pm;
             final AtomicBoolean success = new AtomicBoolean(false);
             SwingUtilities.invokeAndWait(() -> {
+                if (targetProgramManager.getCurrentProgram() != targetProgram) {
+                    targetProgramManager.setCurrentProgram(targetProgram);
+                }
                 success.set(gts.goTo(targetAddr));
             });
 
@@ -4309,6 +4843,44 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
         } catch (Exception e) {
             return "{\"error\": \"Failed to navigate: " + escapeJson(e.getMessage()) + "\"}";
         }
+    }
+
+    /**
+     * Resolve one exact program already open in a CodeBrowser. Full project
+     * paths are matched exactly. Bare names are accepted only when exactly one
+     * distinct open Program has that exact name. This never uses the provider's
+     * fuzzy/on-demand resolution path.
+     */
+    private ExactOpenProgramResolver.Selection resolveExactOpenGuiProgram(
+            String programName) {
+        Project project = tool.getProject();
+        if (project == null || project.getToolManager() == null) {
+            return new ExactOpenProgramResolver.Selection(
+                null, null, null, null,
+                "No project or ToolManager is available");
+        }
+
+        List<ExactOpenProgramResolver.Candidate> candidates =
+            new ArrayList<>();
+        for (PluginTool runningTool :
+                project.getToolManager().getRunningTools()) {
+            if (runningTool.getService(GoToService.class) == null) {
+                continue;
+            }
+            ghidra.app.services.ProgramManager candidateProgramManager =
+                runningTool.getService(
+                    ghidra.app.services.ProgramManager.class);
+            if (candidateProgramManager == null) {
+                continue;
+            }
+            for (Program openProgram :
+                    candidateProgramManager.getAllOpenPrograms()) {
+                candidates.add(new ExactOpenProgramResolver.Candidate(
+                    openProgram, runningTool, candidateProgramManager));
+            }
+        }
+        return ExactOpenProgramResolver.resolve(
+            programName, candidates);
     }
 
     private String authenticateServer(String username, String password) {
@@ -4345,49 +4917,130 @@ public class GhidraMCPPlugin extends Plugin implements ApplicationLevelPlugin {
 
     @Override
     public void dispose() {
-        // Deregister from UDS ServerManager
-        ServerManager.getInstance().deregisterTool(tool);
+        GhidraMCPPlugin survivor = null;
+        GhidraMCPPlugin debuggerSurvivor = null;
+        synchronized (SERVER_LIFECYCLE_LOCK) {
+            boolean wasLifecycleOwner =
+                lifecycleOwner == this;
 
-        liveInstances.remove(this);
-        instanceCount--;
+            // Lifecycle membership, UDS deregistration, ownership transfer,
+            // and any TCP rebind are one transaction. A survivor cannot
+            // Stop/Restart between ownership transfer and route rebinding.
+            boolean wasRegistered =
+                liveInstances.remove(this);
+            if (wasRegistered) {
+                ServerManager.getInstance()
+                    .deregisterTool(tool);
+                instanceCount =
+                    Math.max(0, instanceCount - 1);
+            }
+            // Native debugger state is process-scoped and may outlive this
+            // CodeBrowser tool. Select a routable successor for it regardless
+            // of which window owned TCP; a non-owner can still be handling a
+            // live attach or retained cleanup when it is closed.
+            debuggerSurvivor = liveInstances.isEmpty()
+                ? null
+                : liveInstances.get(0);
 
-        // This instance's programProvider is dead either way — release the
-        // programs it was holding, regardless of whether other windows
-        // survive. (Previously only the last-disposed instance released.)
-        try {
-            programProvider.releaseAll();
-        } catch (Exception e) {
-            Msg.warn(this, "GhidraMCP: releaseAll on dispose: " + e.getMessage());
+            if (instanceCount == 0) {
+                // With no live plugin tools, no process-global route may keep
+                // callbacks into a disposed service instance.
+                stopServer();
+                lifecycleOwner = null;
+            } else if (wasLifecycleOwner) {
+                survivor = liveInstances.isEmpty()
+                    ? null
+                    : liveInstances.get(0);
+
+                if (ownsServer && isServerRunning()) {
+                    // The TCP route lambdas capture this instance's services.
+                    // Validate the survivor before stopping the current route,
+                    // then transfer and rebind while still holding the
+                    // lifecycle lock.
+                    ServerPortPolicy.Selection survivorPortSelection = null;
+                    boolean survivorTcpEnabled = false;
+                    if (survivor != null) {
+                        Options survivorOptions =
+                            survivor.tool.getOptions(
+                                OPTION_CATEGORY_NAME);
+                        survivorTcpEnabled =
+                            survivorOptions.getBoolean(
+                                TCP_ENABLED_OPTION,
+                                DEFAULT_TCP_ENABLED);
+                        try {
+                            if (survivorTcpEnabled) {
+                                survivorPortSelection =
+                                    survivor.resolveTcpPortSelection(
+                                        survivorOptions);
+                            }
+                        } catch (IOException e) {
+                            Msg.error(this, "GhidraMCP: TCP will stop "
+                                + "during ownership handoff because the "
+                                + "surviving tool window has an invalid "
+                                + "server configuration: " +
+                                e.getMessage());
+                        }
+                    }
+
+                    stopServer();
+                    lifecycleOwner = survivor;
+                    if (survivor != null &&
+                            survivorTcpEnabled &&
+                            survivorPortSelection != null) {
+                        try {
+                            survivor.startServer(
+                                survivorPortSelection);
+                        } catch (IOException e) {
+                            Msg.error(this, "GhidraMCP: failed to restart "
+                                + "TCP server on surviving tool window: "
+                                + e.getMessage() + " — use Tools > "
+                                + "GhidraMCP > Start Server.");
+                        }
+                    } else if (survivor != null &&
+                            !survivorTcpEnabled) {
+                        Msg.info(this, "GhidraMCP: TCP remains "
+                            + "stopped after handoff because the "
+                            + "surviving tool window has TCP disabled.");
+                    }
+                } else {
+                    // No TCP callbacks are bound to this instance. Transfer
+                    // only lifecycle authority (for example, UDS-only mode).
+                    ownsServer = false;
+                    lifecycleOwner = survivor;
+                }
+            } else {
+                // A non-owner disposal must never stop or restart process-
+                // global transports, even if a historical flag is stale.
+                ownsServer = false;
+                Msg.info(this, "GhidraMCP: " + instanceCount
+                    + " tool window(s) still active, keeping server running.");
+            }
         }
 
-        if (instanceCount <= 0) {
-            stopServer();
-            instanceCount = 0;
-        } else if (ownsServer) {
-            // The TCP routes (createContext lambdas) captured THIS
-            // instance's services. With this PluginTool now disposed,
-            // every subsequent HTTP request would execute against stale
-            // services. Hand the server to a surviving instance by
-            // restarting it so the routes re-bind to live services.
-            Msg.info(this, "GhidraMCP: owning tool window closed with "
-                + instanceCount + " other window(s) still active — handing "
-                + "TCP server ownership to a survivor.");
-            stopServer();
-            ownsServer = false;
-            GhidraMCPPlugin survivor = liveInstances.isEmpty() ? null : liveInstances.get(0);
-            if (survivor != null) {
-                try {
-                    survivor.startServer();
-                    survivor.ownsServer = true;
-                } catch (IOException e) {
-                    Msg.error(this, "GhidraMCP: failed to restart TCP server "
-                        + "on surviving tool window: " + e.getMessage()
-                        + " — use Tools > GhidraMCP > Start Server.");
-                }
-            }
+        if (survivor != null) {
+            survivor.updateMenuActionStates();
+        }
+
+        // A plugin/window closing is never authorization to kill, detach, or
+        // clean up a live target. Preserve the exact native session, pending
+        // cleanup record, and breakpoint ledger in DebuggerService's
+        // process-scoped lifecycle state so the replacement route can
+        // re-prove and operate on the same target safely.
+        debuggerService.onHostingPluginDisposed(
+            debuggerSurvivor == null
+                ? null
+                : debuggerSurvivor.debuggerService);
+
+        // This instance's provider is no longer reachable from shared TCP
+        // routes after the synchronized handoff above.
+        providerReleasePending.set(true);
+        if (ownedTcpActiveRequests.get() == 0) {
+            releaseProgramProviderOnce();
         } else {
-            Msg.info(this, "GhidraMCP: " + instanceCount
-                + " tool window(s) still active, keeping server running.");
+            Msg.warn(this,
+                "GhidraMCP: retaining provider state because " +
+                    ownedTcpActiveRequests.get() +
+                    " stopped-generation request(s) have not drained.");
         }
         if (startServerAction != null) {
             tool.removeAction(startServerAction);
