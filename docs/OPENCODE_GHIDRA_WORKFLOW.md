@@ -136,7 +136,7 @@ and Pester tests are offline or isolated-runtime evidence only. They do not by
 themselves prove a live TraceRMI attach, mapping, breakpoint, run-control
 result, or detach. The accepted two-process lifecycle, earlier failed
 automation, exact OpenCode sessions, and deferred capabilities are recorded in
-[the 2026-07-29 live qualification report](qualification/2026-07-29-LIVE-DEBUGGER-QUALIFICATION.md).
+[the 2026-07-30 live qualification report](qualification/2026-07-30-LIVE-DEBUGGER-QUALIFICATION.md).
 No dynamic tool group was loaded in that run, so the `tools/list_changed`
 refresh check was not applicable; it remains required whenever a future run
 does load one.

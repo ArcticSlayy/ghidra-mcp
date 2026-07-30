@@ -1,12 +1,19 @@
 # Ghidra TraceRMI live debugger qualification — 2026-07-29
 
+> **Superseded for current-artifact qualification by
+> `2026-07-30-LIVE-DEBUGGER-QUALIFICATION.md`.** This report remains
+> historical evidence for its own run ID, commit, artifacts, OpenCode
+> sessions/models, and process lifecycles. It must not be used to identify or
+> qualify the 2026-07-30 artifact and run.
+
 ## Decision
 
 **Accepted with recorded transcript caveats.**
 
 The native `debugger_*` MCP surface completed two controlled x64 Windows
 fixture-process lifecycles through Ghidra 12.1.2 and OpenCode 1.18.9. The first
-process is one self-contained, error-free OpenCode transcript. The second
+process is one self-contained OpenCode transcript with the caveats recorded
+below. The second
 process completed across two OpenCode sessions: the first session made two
 malformed, truncated calls that were rejected and then corrected, and the
 second session inherited the exact MCP-owned EXE breakpoint from the first

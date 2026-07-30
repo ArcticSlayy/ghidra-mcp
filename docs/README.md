@@ -17,6 +17,8 @@ release notes for Ghidra MCP.
 - Read `MCP_TOOL_SAFETY.md` before approving state-changing MCP calls.
 - Read `REVERSE_ENGINEERING_RESEARCH.md` for the static/dynamic analysis
   evidence workflow.
+- Read `PROFESSIONAL_RE_MCP_ROADMAP.md` for the researched, safety-gated
+  professional debugger and reverse-engineering feature order.
 - Read `qualification/` for dated accepted and failed live evidence.
 - Read `NAMING_CONVENTIONS.md` for naming and file-layout guidance.
 - Read `releases/README.md` for version-specific release notes.
@@ -51,6 +53,7 @@ docs/
 ├── DEBUGGER_MCP_WORKFLOW.md
 ├── MCP_TOOL_SAFETY.md
 ├── OPENCODE_GHIDRA_WORKFLOW.md
+├── PROFESSIONAL_RE_MCP_ROADMAP.md
 ├── REVERSE_ENGINEERING_RESEARCH.md
 ├── QUICK_REFERENCE_SCRIPTS.md
 ├── SESSION_SUMMARY_DOCUMENTATION_SYSTEM.md

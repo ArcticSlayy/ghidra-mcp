@@ -2,8 +2,9 @@
 
 **Scope:** Ghidra 12.1.2 on Windows, and this repository's GhidraMCP 6.0.0
 bridge. **Research date:** 2026-07-29. This is a repeatable workflow and
-qualification guide. The bounded behaviors proven live on that date are linked
-from the qualification status below; the rest remain guidance or deferred.
+qualification guide. The current bounded behaviors were requalified against
+the exact hardened artifact on 2026-07-30 and are linked below; the rest remain
+guidance or deferred.
 Only analyze programs and processes you are authorized to inspect.
 
 ## Status vocabulary
@@ -154,8 +155,9 @@ snapshot, module, and mapping concepts carry across platforms. Its Windows
 getting-started material specifically selects `dbgeng`; its memory-map material
 explains that the Static Mappings table is the correlation authority.
 
-The repository's accepted and failed automation evidence is preserved in
-[the 2026-07-29 live qualification report](qualification/2026-07-29-LIVE-DEBUGGER-QUALIFICATION.md).
+The current exact-artifact evidence is preserved in
+[the 2026-07-30 live qualification report](qualification/2026-07-30-LIVE-DEBUGGER-QUALIFICATION.md).
+The 2026-07-29 report remains historical evidence for its own build and run.
 
 ## 4. What MCP may automate—and what it cannot prove
 
@@ -293,7 +295,10 @@ symbols beyond what is needed to reproduce the conclusion.
 
 The repository's [native debugger MCP workflow](DEBUGGER_MCP_WORKFLOW.md) and
 [fixture qualification guide](qualification/FIXTURE_QUALIFICATION.md) are the
-more detailed acceptance contracts for the local implementation.
+more detailed acceptance contracts for the local implementation. The
+[professional MCP roadmap](PROFESSIONAL_RE_MCP_ROADMAP.md) separates
+researched next capabilities from the surface that is implemented and
+qualified today.
 
 ## Primary references
 

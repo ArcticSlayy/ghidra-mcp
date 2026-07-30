@@ -470,10 +470,14 @@ the next control action.
 ## Qualification status
 
 This document is the acceptance contract. The controlled scope recorded in
-[the 2026-07-29 report](qualification/2026-07-29-LIVE-DEBUGGER-QUALIFICATION.md)
+[the 2026-07-30 report](qualification/2026-07-30-LIVE-DEBUGGER-QUALIFICATION.md)
 is live-qualified only for the behaviors it actually exercised. Deferred
 breakpoint kinds, watch behavior, exception policy, remote/kernel debugging,
 TTD, writes, and function calls remain unqualified.
+
+The [professional MCP roadmap](PROFESSIONAL_RE_MCP_ROADMAP.md) prioritizes
+stop-event evidence, exact thread/frame selectors, bounded snapshot history,
+and breakpoint parity. Its entries are research, not qualification claims.
 
 ## Primary references
 
