@@ -42,6 +42,24 @@ public class DebuggerServiceLifecycleTest extends TestCase {
         return new DebuggerService(null, null, null);
     }
 
+    public void testRunControlOutcomeUnknownResponseIsMachineReadable()
+            throws Exception {
+        Response response = DebuggerService.runControlOutcomeUnknown(
+                "step_over", new Exception("completion timeout"));
+        Map<String, Object> result =
+                JsonHelper.parseJson(response.toJson());
+
+        assertEquals("outcome_unknown", result.get("status"));
+        assertEquals("step_over", result.get("action"));
+        assertEquals(Boolean.TRUE, result.get("outcome_unknown"));
+        assertEquals("unknown", result.get("action_dispatched"));
+        assertEquals(Boolean.FALSE, result.get("retry_safe"));
+        assertTrue(String.valueOf(result.get("error"))
+                .contains("completion timeout"));
+        assertTrue(String.valueOf(result.get("next_action"))
+                .contains("never replay"));
+    }
+
     public void testPluginClosePreservesExactSessionPendingCleanupAndLedger()
             throws Exception {
         DebuggerService oldRoute = service();

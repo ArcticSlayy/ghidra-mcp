@@ -2413,6 +2413,30 @@ public class DebuggerService {
         }
     }
 
+    /**
+     * Return a machine-readable fail-closed receipt after a run-control action
+     * crossed its side-effect boundary but its completion could not be
+     * observed.  Every caller must retain the ambiguity and must not replay
+     * the action based only on a later target state.
+     */
+    static Response runControlOutcomeUnknown(
+            String action, Exception outcomeUnknown) {
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("error",
+                "Debugger " + action +
+                        " outcome is unknown after its dispatch boundary: " +
+                        outcomeUnknown.getMessage());
+        result.put("status", "outcome_unknown");
+        result.put("action", action);
+        result.put("outcome_unknown", true);
+        result.put("action_dispatched", "unknown");
+        result.put("retry_safe", false);
+        result.put("next_action",
+                "Re-read debugger_status and trace state; never replay this " +
+                        "run-control action based only on an observed state.");
+        return Response.text(JsonHelper.toJson(result));
+    }
+
     private NativeDetachAttempt detachAttemptFor(LaunchResult result) {
         if (result == null) return null;
         synchronized (nativeSessionLock) {
@@ -5188,9 +5212,13 @@ public class DebuggerService {
         }
         try (control) {
             TraceContext ctx = control.context();
-            invokeReprovedSessionAction(
-                    ctx, ActionName.RESUME,
-                    ctx.session.traceProcessObjectPath());
+            try {
+                invokeReprovedSessionAction(
+                        ctx, ActionName.RESUME,
+                        ctx.session.traceProcessObjectPath());
+            } catch (TargetActionOutcomeUnknownException outcomeUnknown) {
+                return runControlOutcomeUnknown("resume", outcomeUnknown);
+            }
             return Response.ok(Map.of(
                     "status", "action_accepted",
                     "action", "resume"));
@@ -5215,10 +5243,8 @@ public class DebuggerService {
                         ctx.session.traceProcessObjectPath());
             } catch (TargetActionOutcomeUnknownException
                     outcomeUnknown) {
-                return Response.err(
-                        "Interrupt outcome is unknown after a dispatch attempt; " +
-                                "action_dispatched=unknown. Re-read debugger_status and do not replay based only on a STOPPED state: " +
-                                outcomeUnknown.getMessage());
+                return runControlOutcomeUnknown(
+                        "interrupt", outcomeUnknown);
             } catch (Exception actionFailure) {
                 TraceContext fresh =
                         contextForSession(ctx.session());
@@ -5256,8 +5282,13 @@ public class DebuggerService {
         }
         try (control) {
             TraceContext ctx = control.context();
-            invokeReprovedThreadAction(
-                    ctx, ActionName.STEP_INTO);
+            try {
+                invokeReprovedThreadAction(
+                        ctx, ActionName.STEP_INTO);
+            } catch (TargetActionOutcomeUnknownException outcomeUnknown) {
+                return runControlOutcomeUnknown(
+                        "step_into", outcomeUnknown);
+            }
             return Response.ok(Map.of(
                     "status", "action_accepted",
                     "action", "step_into"));
@@ -5276,8 +5307,13 @@ public class DebuggerService {
         }
         try (control) {
             TraceContext ctx = control.context();
-            invokeReprovedThreadAction(
-                    ctx, ActionName.STEP_OVER);
+            try {
+                invokeReprovedThreadAction(
+                        ctx, ActionName.STEP_OVER);
+            } catch (TargetActionOutcomeUnknownException outcomeUnknown) {
+                return runControlOutcomeUnknown(
+                        "step_over", outcomeUnknown);
+            }
             return Response.ok(Map.of(
                     "status", "action_accepted",
                     "action", "step_over"));
@@ -5296,8 +5332,13 @@ public class DebuggerService {
         }
         try (control) {
             TraceContext ctx = control.context();
-            invokeReprovedThreadAction(
-                    ctx, ActionName.STEP_OUT);
+            try {
+                invokeReprovedThreadAction(
+                        ctx, ActionName.STEP_OUT);
+            } catch (TargetActionOutcomeUnknownException outcomeUnknown) {
+                return runControlOutcomeUnknown(
+                        "step_out", outcomeUnknown);
+            }
             return Response.ok(Map.of(
                     "status", "action_accepted",
                     "action", "step_out"));

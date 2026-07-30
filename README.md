@@ -374,10 +374,11 @@ cross-program tools' `source_program`/`target_program` or `program_a`/`program_b
 one arrives empty). A forgotten selector surfaces as a loud error on the first
 bad call instead of a silent write to the wrong binary. `open_program` and
 `close_program` remain available because their `path`/`name` identities are
-explicit. The selector-free `tool_goto_address` and `tool_launch_codebrowser`
-GUI convenience routes are hidden from the strict bridge because they can fall
-back to mutable CodeBrowser state. Off by default: with the variable unset the
-bridge sends calls unchanged and both GUI convenience routes remain available.
+explicit. The selector-free `get_data_type_size`, `tool_goto_address`, and
+`tool_launch_codebrowser` GUI routes are hidden from the strict bridge because
+they can fall back to mutable CodeBrowser state. Off by default: with the
+variable unset the bridge sends calls unchanged and all three interactive
+routes remain available.
 
 #### Reducing tool-context overhead
 

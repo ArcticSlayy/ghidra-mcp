@@ -14,10 +14,11 @@ select or restrict a provider, model, agent, or mode.
 - Treat a connection, schema, selector, identity, or capability mismatch as a
   failed qualification. Do not silently fall back.
 - The extension publishes the audited 239-route GUI-safe schema. Strict
-  program routing exposes 237 of those routes through the bridge:
-  selector-free `tool_goto_address` and `tool_launch_codebrowser` are omitted
-  because they can use mutable CodeBrowser state. Normal non-strict OpenCode
-  retains all 239. Headless project lifecycle, Ghidra server
+  program routing exposes 236 of those routes through the bridge:
+  selector-free `get_data_type_size`, `tool_goto_address`, and
+  `tool_launch_codebrowser` are omitted because they can use mutable
+  CodeBrowser state. Normal non-strict OpenCode retains all 239. Headless
+  project lifecycle, Ghidra server
   administration/version control, bridge bootstrap, schema bootstrap,
   open-project, and application-shutdown routes are intentionally not
   advertised.
@@ -89,6 +90,10 @@ Use only Ghidra's built-in Debugger/TraceRMI path:
 8. Read registers, stack, and only the bounded memory needed for the task.
 9. Step only from a verified controlled stop; after every step, resume, or
    interrupt receipt, poll independently for its resulting snapshot/state.
+   If any run-control result reports `outcome_unknown=true`,
+   `action_dispatched="unknown"`, and `retry_safe=false`, never replay that
+   action. Re-read status and trace state and retain the ambiguity even if the
+   target later appears RUNNING or STOPPED.
 10. Remove temporary breakpoints.
 11. Detach and require its successful receipt fields (`target_preserved=true`,
     `target_alive=true`, `session_active=false`, and `target_connected=false`)
@@ -102,6 +107,12 @@ state-changing actions. The project config marks every
 Do not run this qualification lane with OpenCode `--auto`: auto mode can
 approve `ask` rules and therefore removes the interactive prompt. Treat the
 permission setting as a client UX guard, not an authorization boundary.
+
+Strict one-program routing also hides `get_data_type_size`,
+`tool_goto_address`, and `tool_launch_codebrowser`. Their published GUI
+schemas have no exact `program` selector and otherwise fall back to mutable
+CodeBrowser state. They remain available in ordinary non-strict interactive
+OpenCode sessions.
 
 ## Repository qualification fixture
 

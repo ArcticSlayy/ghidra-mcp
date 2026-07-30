@@ -92,6 +92,7 @@ STRICT_SCHEMA_DENYLIST = frozenset(
 # preserving ordinary, non-strict OpenCode behavior.
 STRICT_PROGRAM_SELECTOR_EXCLUDED_ENDPOINTS = frozenset(
     {
+        "/get_data_type_size",
         "/tool/goto_address",
         "/tool/launch_codebrowser",
     }

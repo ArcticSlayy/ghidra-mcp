@@ -72,10 +72,10 @@ This disables only the optional `windbg_*` fallback; native Ghidra
 `debugger_*` tools remain the qualification authority.
 
 Required program routing also removes the selector-free
-`tool_goto_address` and `tool_launch_codebrowser` convenience routes from the
-qualification bridge. They remain available in ordinary non-strict OpenCode;
-their omission here prevents ambient CodeBrowser program state from becoming
-an implicit target.
+`get_data_type_size`, `tool_goto_address`, and `tool_launch_codebrowser` routes
+from the qualification bridge. They remain available in ordinary non-strict
+OpenCode; their omission here prevents ambient CodeBrowser program state from
+becoming an implicit target.
 
 It contains no provider, model, or agent override. It does not change global
 subscriptions, the operator's model/provider choice, selected agent/mode, or
@@ -346,8 +346,12 @@ Required sequence:
    polling for a recoverable stopped state and an advanced snapshot.
 8. Resume, then interrupt. For interrupt, `action_dispatched=true` is likewise
    a receipt, not proof of a stop; poll for the stopped state and new snapshot.
-   If the response says `action_dispatched=unknown`, do not replay it based only
-   on a STOPPED observation—re-read status and retain the ambiguity.
+   For resume, interrupt, step into, step over, and step out, a response with
+   `outcome_unknown=true`, `action_dispatched="unknown"`, and
+   `retry_safe=false` means the side-effect boundary was crossed but completion
+   was not observed. Re-read status and trace state, retain the ambiguity, and
+   **never replay that action** based only on a later RUNNING or STOPPED
+   observation.
 
 Hardware execute/read/write breakpoint support must remain
 **not live-qualified** until explicit target/backend tests prove it. The same

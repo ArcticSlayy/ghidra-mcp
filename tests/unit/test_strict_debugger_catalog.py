@@ -32,13 +32,19 @@ def _native_debugger_raw_schema() -> dict:
 
 
 def _native_debugger_with_unbound_gui_raw_schema() -> dict:
-    """Add the two GUI routes that cannot preserve an exact program identity."""
+    """Add GUI routes that cannot preserve an exact program identity."""
     raw_schema = _native_debugger_raw_schema()
     raw_schema["tools"].extend(
         {
             "path": endpoint,
-            "method": "POST",
-            "category": "utility",
+            "method": (
+                "GET" if endpoint == "/get_data_type_size" else "POST"
+            ),
+            "category": (
+                "datatype"
+                if endpoint == "/get_data_type_size"
+                else "utility"
+            ),
             "params": [],
         }
         for endpoint in sorted(
@@ -145,6 +151,7 @@ def test_unsafe_infrastructure_schema_route_keeps_non_strict_behavior(monkeypatc
 
 def test_program_selector_exclusion_contract_is_exact():
     assert registry.STRICT_PROGRAM_SELECTOR_EXCLUDED_ENDPOINTS == {
+        "/get_data_type_size",
         "/tool/goto_address",
         "/tool/launch_codebrowser",
     }
@@ -179,7 +186,7 @@ def test_unbound_gui_routes_keep_ordinary_opencode_behavior(monkeypatch):
         endpoint.lstrip("/").replace("/", "_")
         for endpoint in registry.STRICT_PROGRAM_SELECTOR_EXCLUDED_ENDPOINTS
     }
-    assert registered == len(registry.STRICT_NATIVE_DEBUGGER_TOOLS) + 2 == 24
+    assert registered == len(registry.STRICT_NATIVE_DEBUGGER_TOOLS) + 3 == 25
     assert expected_names <= set(state._dynamic_tool_names)
     assert expected_names <= set(mcp._tool_manager._tools)
 

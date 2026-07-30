@@ -24,10 +24,11 @@ own allow/ask/deny policy. The server-side controls remain authoritative:
 - `GHIDRA_MCP_REQUIRE_PROGRAM_SELECTORS` explicit program routing
 
 When explicit program routing is enabled, the bridge removes
-`tool_goto_address` and `tool_launch_codebrowser` from its effective and lazy
-tool catalogs. Those two GUI schemas do not carry a qualified program identity
-and can otherwise use mutable CodeBrowser state. This is a strict-mode
-restriction only; normal OpenCode sessions retain both tools.
+`get_data_type_size`, `tool_goto_address`, and `tool_launch_codebrowser` from
+its effective and lazy tool catalogs. Those three GUI schemas do not carry a
+qualified program identity and can otherwise use mutable CodeBrowser state.
+This is a strict-mode restriction only; normal OpenCode sessions retain all
+three tools.
 
 ## Why method alone is insufficient
 

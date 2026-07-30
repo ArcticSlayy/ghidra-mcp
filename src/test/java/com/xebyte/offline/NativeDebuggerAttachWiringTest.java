@@ -1206,6 +1206,12 @@ public class NativeDebuggerAttachWiringTest extends TestCase {
             String endpoint = body(src, path);
             assertTrue(path + " must not claim an unobserved target state",
                     endpoint.contains("\"action_accepted\""));
+            assertTrue(path + " must convert post-dispatch uncertainty into " +
+                            "the shared machine-readable no-replay response",
+                    endpoint.contains(
+                            "catch (TargetActionOutcomeUnknownException") &&
+                            endpoint.contains(
+                                    "runControlOutcomeUnknown("));
         }
         String interrupt = body(src, "/debugger/interrupt");
         assertTrue("An interrupt racing with a breakpoint stop must reprove and " +
@@ -1216,7 +1222,10 @@ public class NativeDebuggerAttachWiringTest extends TestCase {
         assertTrue("A failure after the action side-effect boundary must be " +
                         "reported as outcome-unknown, never as not dispatched",
                 src.contains("TargetActionOutcomeUnknownException") &&
-                        interrupt.contains("action_dispatched=unknown") &&
+                        src.contains(
+                                "result.put(\"action_dispatched\", \"unknown\")") &&
+                        src.contains(
+                                "result.put(\"retry_safe\", false)") &&
                         interrupt.indexOf(
                                 "catch (TargetActionOutcomeUnknownException") <
                                 interrupt.indexOf(

@@ -73,11 +73,17 @@ Complete version history for the Ghidra MCP Server project.
   stale-client dry-run requests now fail closed before any mutation. Only an
   absent or explicitly false flag may proceed; true and malformed present
   values are refused.
-- Hid `tool_goto_address` and `tool_launch_codebrowser` from bridge catalogs
-  whenever strict program-selector routing is enabled. Their published GUI
-  schemas do not carry an exact program identity, so admitting them could fall
-  back to mutable CodeBrowser state. Ordinary non-strict OpenCode sessions keep
-  both convenience tools.
+- Hid `get_data_type_size`, `tool_goto_address`, and
+  `tool_launch_codebrowser` from bridge catalogs whenever strict
+  program-selector routing is enabled. Their published GUI schemas do not
+  carry an exact program identity, so admitting them could fall back to
+  mutable CodeBrowser state. Ordinary non-strict OpenCode sessions keep all
+  three interactive tools.
+- Made post-dispatch uncertainty for native resume, interrupt, step into,
+  step over, and step out machine-readable with
+  `outcome_unknown=true`, `action_dispatched="unknown"`, and
+  `retry_safe=false`. Clients are explicitly told to observe status/trace
+  state and never replay an ambiguous run-control action.
 
 ### Testing
 
